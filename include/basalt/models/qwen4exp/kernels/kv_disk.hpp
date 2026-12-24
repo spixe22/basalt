@@ -76,14 +76,17 @@ struct KvDiskDevCtl {
     int32_t prep_failed = 0;
     int32_t wait_failed = 0;
 };
-inline KvDiskBytes kv_disk_bytes(const QsaShapes& s, int n_layers, int64_t max_blocks, int64_t staging_blocks) {
-    const uint64_t scale_elems = (uint64_t) s.n_head_kv * (uint64_t) s.page_size * (uint64_t) (s.head_dim / KV_Q8_GROUP);
-    const uint64_t half_scale_bytes = scale_elems * 2;   // FP16 scales, K and V
+inline KvDiskBytes kv_disk_bytes(const QsaShapes& s, int n_layers, int64_t max_blocks, int64_t staging_blocks,
+                                 int fmt = kKvInt8) {
+    const bool side_scales = (fmt == kKvInt8);
+    const uint64_t scale_elems =
+        side_scales ? (uint64_t) s.n_head_kv * (uint64_t) s.page_size * (uint64_t) (s.head_dim / KV_Q8_GROUP) : 0;
+    const uint64_t half_scale_bytes = scale_elems * 2;   // FP16 scales, K and V (INT8 only; K8V4/K8V5 pack inside 4096 B page)
     KvDiskBytes b;
     b.pinned = sizeof(KvDiskDoorbell) + (uint64_t) staging_blocks * 2 * sizeof(int32_t) +
                (uint64_t) staging_blocks * kKvDiskPageBytes +
                (uint64_t) staging_blocks * 2 * half_scale_bytes + (uint64_t) n_layers * sizeof(int64_t);
-    b.pageable = (uint64_t) n_layers * (uint64_t) max_blocks * 2 * half_scale_bytes +   // per-layer scale tables
+    b.pageable = (uint64_t) n_layers * (uint64_t) max_blocks * 2 * half_scale_bytes +   // per-layer scale tables (INT8 only)
                  (uint64_t) kKvDiskFlushBatchBlocks * kKvDiskPageBytes;                  // h_flush_buf_
     b.vram = (uint64_t) staging_blocks * 2 * sizeof(int32_t) + sizeof(KvDiskDevCtl);     // ring index buffers + dev ctl
     return b;
@@ -98,12 +101,16 @@ struct KvDiskDev {
     int32_t* ring_blocks = nullptr;    ///< device [staging_blocks]
     int32_t* ring_slots = nullptr;     ///< device [staging_blocks]
     uint8_t* stage_codes = nullptr;    ///< mapped host [staging_blocks * kKvDiskPageBytes]
-    uint16_t* stage_scales = nullptr;  ///< mapped host [staging_blocks * 2 * half_scale_elems]
+    uint16_t* stage_scales = nullptr;  ///< mapped host [staging_blocks * 2 * half_scale_elems] (INT8 only)
     int64_t max_blocks = 0;
     int64_t staging_blocks = 0;
     const volatile int64_t* flushed_blocks = nullptr;   ///< mapped [1] device pointer for this layer
     int half_code_bytes = 0;
     int half_scale_bytes = 0;
+    int fmt = kKvInt8;
+    int k_bytes = 0;                   ///< plane 0 bytes per block (INT8: k_q, K8V4: k_q, K8V5: k_q80)
+    int v_bytes = 0;                   ///< plane 1 bytes per block (INT8: v_q, K8V4: v_q4, K8V5: v_q51)
+    int k_scale_bytes = 0;             ///< plane 2 bytes per block (K8V4: k_scale in page; INT8: side scale)
 };
 
 struct KvDiskCounters {
@@ -127,14 +134,18 @@ public:
 
     /// Initializes the backing file in `dir`, shared staging buffers, and the host I/O worker.
     bool init(const std::string& dir, int n_layers, int64_t max_blocks, const QsaShapes& s, std::string& err,
-              int64_t ring_blocks = kKvDiskDefaultRingBlocks, int64_t staging_blocks = kKvDiskMaxWindowBlocks);
+              int64_t ring_blocks = kKvDiskDefaultRingBlocks, int64_t staging_blocks = kKvDiskMaxWindowBlocks,
+              int fmt = kKvInt8);
 
     /// Stops the worker, releases CUDA/host buffers, and closes the backing file (DirectFile cleans it up on close).
     void release();
 
-    /// Registers one layer's host circular ring pointers (CPU-accessible host addresses) and allocates scale tables.
+    /// Registers one layer's INT8 host circular ring pointers (CPU-accessible host addresses) and allocates scale tables.
     bool register_layer(int layer, int8_t* ring_k, int8_t* ring_v, uint16_t* ring_ks, uint16_t* ring_vs,
                         std::string& err);
+
+    /// Registers one layer's K8V4 or K8V5 host circular ring pointers (all planes pack inside 4096 B disk pages).
+    bool register_layer_packed(int layer, uint8_t* ring_k, uint8_t* ring_v, uint16_t* ring_ks, std::string& err);
 
     /// Flushes committed blocks `[flushed_blocks, upto_blocks)` from layer's host circular ring to disk.
     bool flush_committed(int layer, int64_t upto_blocks, std::string& err);
@@ -177,6 +188,7 @@ public:
     /// Returns device descriptor for `layer` (includes current `flushed_blocks`).
     KvDiskDev dev_for_layer(int layer) const;
 
+    int fmt() const { return fmt_; }
     int64_t ring_blocks() const { return ring_blocks_; }
     int64_t staging_blocks() const { return staging_blocks_; }
     int64_t max_blocks() const { return max_blocks_; }
@@ -200,8 +212,8 @@ public:
 
 private:
     struct LayerState {
-        int8_t* ring_k = nullptr;
-        int8_t* ring_v = nullptr;
+        uint8_t* ring_k = nullptr;
+        uint8_t* ring_v = nullptr;
         uint16_t* ring_ks = nullptr;
         uint16_t* ring_vs = nullptr;
         std::vector<uint16_t> h_k_scale;
@@ -210,6 +222,8 @@ private:
         bool registered = false;
     };
 
+    void pack_ring_to_page(const LayerState& L, int64_t slot, uint8_t* dst) const;
+    void unpack_page_to_ring(const LayerState& L, int64_t slot, const uint8_t* src) const;
     void publish_flushed(int layer, int64_t blocks);
     uint64_t file_offset(int layer, int64_t block_id) const;
     void worker_loop();
@@ -223,6 +237,10 @@ private:
     int64_t ring_blocks_ = 0;
     int64_t staging_blocks_ = 0;
     QsaShapes shapes_{};
+    int fmt_ = kKvInt8;
+    int k_bytes_ = 0;
+    int v_bytes_ = 0;
+    int k_scale_bytes_ = 0;
     int half_code_bytes_ = 0;
     int half_scale_bytes_ = 0;
     int half_scale_elems_ = 0;
@@ -289,6 +307,6 @@ void kv_disk_unpack_selected(const QsaAttnPools& stage, int64_t count, const KvD
 /// `resident` holds into `stage` and unmarks them: the blocks left are the ones to read. False on a CUDA error.
 bool kv_disk_select_blocks(const QsaAttnPools& stage, const QsaAttnPools& resident, const QsaShapes& s,
                            int64_t n_blocks, int64_t rows, int64_t cap, const int32_t* ids, const int32_t* steps,
-                           uint32_t* block_mask, void* stream);
+                           uint32_t* block_mask, void* stream, int fmt = kKvInt8);
 
 }  // namespace basalt::kernels

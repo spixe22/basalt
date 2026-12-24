@@ -313,6 +313,8 @@ int64_t qsa_kv_resident_min();
 /// The same for windows of `rows` queries: kernels::solo_window_rows at the run's flags (a slot run resolves a
 /// segment at a time, so its segments, not the batch window's total, are the bound).
 int64_t qsa_kv_resident_min_for_rows(int rows);
+/// Overflow-proof disk-streaming resident floor for `rows` queries (worst-case rows x 514 + 32 SGF anchors when compact).
+int64_t qsa_kv_disk_resident_min_for_rows(int rows);
 /// The widest single-sequence window this process streams KV for (set before sizing sessions, with the KV flags;
 /// 0 restores main's 8). qsa_kv_resident_min() and --kv-disk's staging follow it.
 void qsa_set_kv_window_rows(int rows);

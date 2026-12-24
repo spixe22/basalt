@@ -222,12 +222,14 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             if (st.kv_k8v5)   // K8V5: both sides rotated above, Q8_0 K blocks and Q5_1 V blocks
                 kv_append_k8v5_step(st.k_q80, st.v_q51, st.page_table, step_t,
                                     v_.kcur_ + t * NKV * HD, v_.vcur_ + t * NKV * HD, s, cs,
-                                    st.host.k_q80, st.host.v_q51);
+                                    st.host.k_q80, st.host.v_q51, st.host.ring_blocks);
             else if (st.kv_hybrid) {   // K8V4: the unused half's lanes folded onto the used pool (layer_run.cpp)
                 KvHostPools hk{}, hv{};
                 if (st.host.present()) {
                     hk.k_q = st.host.k_q; hk.v_q = st.host.k_q; hk.k_scale = st.host.k_scale; hk.v_scale = st.host.k_scale;
+                    hk.ring_blocks = st.host.ring_blocks;
                     hv.k_q4 = st.host.v_q4; hv.v_q4 = st.host.v_q4;
+                    hv.ring_blocks = st.host.ring_blocks;
                 }
                 kv_append_q8_step(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, step_t,
                                   v_.kcur_ + t * NKV * HD, v_.kcur_ + t * NKV * HD, s, cs,

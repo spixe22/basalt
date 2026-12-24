@@ -154,10 +154,10 @@ std::optional<int> validate_kv_streaming(const Options& o) {
 
 const char* kv_disk_error(const Options& o, bool split_mode) {
     if (o.kv_disk.empty()) return nullptr;
-    if (o.kv != "int8") return "--kv-disk requires --kv int8";
+    if (o.kv != "int8" && o.kv != "k8v4" && o.kv != "k8v5") return "--kv-disk requires --kv int8, k8v4, or k8v5";
     // The floor is the run's own window: the normalized width's resolves (whole top-k selections per query,
     // kv_stream.hpp) must fit resident at once. 8-row windows - main's widest - keep the old 20,480 cells.
-    const int64_t min_cells = basalt::core::qsa_kv_resident_min_for_rows(kv_stream_window_rows(o));
+    const int64_t min_cells = basalt::core::qsa_kv_disk_resident_min_for_rows(kv_stream_window_rows(o));
     static std::string min_err;   // the CLI reads one reason at a time, on one thread
     if (o.kv_resident <= 0) {
         min_err = "--kv-disk requires an explicit positive --kv-resident value (minimum " + std::to_string(min_cells) + ")";

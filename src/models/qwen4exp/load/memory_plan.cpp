@@ -585,7 +585,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.host.pinned += (uint64_t) (o.serve ? sessions : 1) * core::session_host_bytes(g, want);
         // The kv-disk tier's shared backing store is one allocation per start when streaming is active
         // (matching session_init's slots < pages check): add its pinned, pageable, and VRAM bytes once.
-        if (!o.kv_disk.empty() && ask.kv == "int8" && o.kv_resident > 0 && g.n_qsa_layers() > 0) {
+        if (!o.kv_disk.empty() && (ask.kv == "int8" || ask.kv == "k8v4" || ask.kv == "k8v5") &&
+            o.kv_resident > 0 && g.n_qsa_layers() > 0) {
             const basalt::kernels::QsaShapes sh = basalt::core::qsa_shapes(g);
             const int64_t pages = (want + sh.page_size - 1) / sh.page_size;
             const int64_t slots =
@@ -593,9 +594,12 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             if (slots < pages) {
                 const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
                 const int n_qsa = (int) std::max<int64_t>(g.n_layers / I, g.n_qsa_layers() > 0 ? 1 : 0);
+                const int disk_fmt = ask.kv == "k8v5" ? basalt::kernels::kKvK8V5
+                                   : ask.kv == "k8v4" ? basalt::kernels::kKvK8V4
+                                                      : basalt::kernels::kKvInt8;
                 const basalt::kernels::KvDiskBytes b = basalt::kernels::kv_disk_bytes(
                     sh, n_qsa, pages,
-                    basalt::kernels::kv_disk_staging_blocks(sh, basalt::core::qsa_kv_window_rows()));
+                    basalt::kernels::kv_disk_staging_blocks(sh, basalt::core::qsa_kv_window_rows()), disk_fmt);
                 p.host.pinned += b.pinned;
                 p.host.pageable += b.pageable;
                 c.workspace += b.vram;

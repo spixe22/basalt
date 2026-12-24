@@ -63,8 +63,15 @@ int main() {
     // Valid INT8 single-GPU configuration.
     if (!expect_null(base_valid(), false, "valid int8 single GPU")) ++fail;
 
-    // Non-INT8 KV formats rejected when --kv-disk is set.
-    for (const char* kv : {"fp16", "nvfp4", "k8v4", "k8v5"}) {
+    // Valid K8V4 and K8V5 single-GPU configurations.
+    for (const char* kv : {"k8v4", "k8v5"}) {
+        Options o = base_valid();
+        o.kv = kv;
+        if (!expect_null(o, false, kv)) ++fail;
+    }
+
+    // Unsupported KV formats rejected when --kv-disk is set.
+    for (const char* kv : {"fp16", "nvfp4"}) {
         Options o = base_valid();
         o.kv = kv;
         if (!expect_err(o, false, "--kv int8", kv)) ++fail;

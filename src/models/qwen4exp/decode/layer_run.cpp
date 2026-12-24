@@ -180,7 +180,9 @@ if (st.kv_hybrid) {
     basalt::kernels::KvHostPools hk{}, hv{};
     if (st.host.present()) {
         hk.k_q = st.host.k_q; hk.v_q = st.host.k_q; hk.k_scale = st.host.k_scale; hk.v_scale = st.host.k_scale;
+        hk.ring_blocks = st.host.ring_blocks;
         hv.k_q4 = st.host.v_q4; hv.v_q4 = st.host.v_q4;
+        hv.ring_blocks = st.host.ring_blocks;
     }
     kv_append_q8_step(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, st.step, b.kcur, b.kcur, s, stream,
                       st.host.present() ? &hk : nullptr);
@@ -193,7 +195,7 @@ if (st.kv_rot) {   // rotated K and V (kv_q4.hpp): Q4_0
 }
 if (st.kv_k8v5) {
     basalt::kernels::kv_append_k8v5_step(st.k_q80, st.v_q51, st.page_table, st.step, b.kcur, b.vcur, s, stream,
-                                         st.host.k_q80, st.host.v_q51);
+                                         st.host.k_q80, st.host.v_q51, st.host.ring_blocks);
 } else if (st.kv_q4) {
     basalt::kernels::kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host, st.kv_fp4);
 } else if (st.kv_int8) kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);    else kv_append_step(st.k_pool, st.v_pool, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host); } /* not K8V4 */    {        const uint64_t nvk = (uint64_t) g.n_head_kv * g.head_dim;        const uint64_t base = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim + 2 * nvk + 8;        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.k_pool, base, nvk / 2, stream);        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.v_pool, base + nvk / 2, nvk / 2, stream);        dump_slot(dump, g, layer, b.vcur, base + nvk, nvk, stream);        dump_slot(dump, g, layer, b.kcur, base + 2 * nvk, nvk, stream);    }    {        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_pooled_stride, st.idx_block_pos};        try {

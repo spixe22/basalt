@@ -12,6 +12,8 @@
 
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/log.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
@@ -97,7 +99,7 @@ void free_direct_mapped(uint8_t*& h, uint8_t*& d) {
 KvDiskBacking::~KvDiskBacking() { release(); }
 
 bool KvDiskBacking::init(const std::string& dir, int n_layers, int64_t max_blocks, const QsaShapes& s, std::string& err,
-                         int64_t ring_blocks, int64_t staging_blocks) {
+                         int64_t ring_blocks, int64_t staging_blocks, int fmt) {
     release();
 
     if (dir.empty()) {
@@ -108,17 +110,53 @@ bool KvDiskBacking::init(const std::string& dir, int n_layers, int64_t max_block
         err = "kv_disk: invalid dimensions for backing store";
         return false;
     }
-
-    const int half_codes = (int) s.n_head_kv * (int) s.page_size * (int) s.head_dim;
-    const int scale_elems = (int) s.n_head_kv * (int) s.page_size * ((int) s.head_dim / KV_Q8_GROUP);
-    const int half_scales = scale_elems * (int) sizeof(uint16_t);
-    if (half_codes * 2 != kKvDiskPageBytes) {
-        err = "kv_disk: expected 4096 B INT8 K+V block size, got " + std::to_string(half_codes * 2);
+    if (fmt != kKvInt8 && fmt != kKvK8V4 && fmt != kKvK8V5) {
+        err = "kv_disk: unsupported KV format " + std::to_string(fmt);
         return false;
     }
-    if (half_codes % 16 != 0 || half_scales % 16 != 0) {
-        err = "kv_disk: block byte runs must be 16-byte aligned";
-        return false;
+
+    const int rows = (int) s.n_head_kv * (int) s.page_size;
+    int k_bytes = 0, v_bytes = 0, k_scale_bytes = 0;
+    int half_codes = 0, scale_elems = 0, half_scales = 0;
+    if (fmt == kKvInt8) {
+        half_codes = rows * (int) s.head_dim;
+        scale_elems = rows * ((int) s.head_dim / KV_Q8_GROUP);
+        half_scales = scale_elems * (int) sizeof(uint16_t);
+        k_bytes = half_codes;
+        v_bytes = half_codes;
+        k_scale_bytes = half_scales;
+        if (k_bytes + v_bytes != kKvDiskPageBytes) {
+            err = "kv_disk: expected 4096 B INT8 K+V block size, got " + std::to_string(k_bytes + v_bytes);
+            return false;
+        }
+        if (half_codes % 16 != 0 || half_scales % 16 != 0) {
+            err = "kv_disk: block byte runs must be 16-byte aligned";
+            return false;
+        }
+    } else if (fmt == kKvK8V4) {
+        k_bytes = rows * (int) s.head_dim;
+        v_bytes = rows * (int) kv_q4_bytes_per_head((int) s.head_dim);
+        scale_elems = rows * ((int) s.head_dim / KV_Q8_GROUP);
+        k_scale_bytes = scale_elems * (int) sizeof(uint16_t);
+        if (k_bytes + v_bytes + k_scale_bytes > kKvDiskPageBytes) {
+            err = "kv_disk: K8V4 block exceeds 4096 B disk page (" + std::to_string(k_bytes + v_bytes + k_scale_bytes) + ")";
+            return false;
+        }
+        if (k_bytes % 16 != 0 || v_bytes % 16 != 0 || k_scale_bytes % 16 != 0) {
+            err = "kv_disk: K8V4 block byte runs must be 16-byte aligned";
+            return false;
+        }
+    } else {   // kKvK8V5
+        k_bytes = rows * (int) kv_k8v5_key_bytes_per_head(s.head_dim);
+        v_bytes = rows * (int) kv_k8v5_value_bytes_per_head(s.head_dim);
+        if (k_bytes + v_bytes > kKvDiskPageBytes) {
+            err = "kv_disk: K8V5 block exceeds 4096 B disk page (" + std::to_string(k_bytes + v_bytes) + ")";
+            return false;
+        }
+        if (k_bytes % 16 != 0 || v_bytes % 16 != 0) {
+            err = "kv_disk: K8V5 block byte runs must be 16-byte aligned";
+            return false;
+        }
     }
 
     if (!platform::make_dirs(dir)) {
@@ -144,6 +182,10 @@ bool KvDiskBacking::init(const std::string& dir, int n_layers, int64_t max_block
     ring_blocks_ = ring_blocks;
     staging_blocks_ = staging_blocks;
     shapes_ = s;
+    fmt_ = fmt;
+    k_bytes_ = k_bytes;
+    v_bytes_ = v_bytes;
+    k_scale_bytes_ = k_scale_bytes;
     half_code_bytes_ = half_codes;
     half_scale_bytes_ = half_scales;
     half_scale_elems_ = scale_elems;
@@ -161,8 +203,9 @@ bool KvDiskBacking::init(const std::string& dir, int n_layers, int64_t max_block
     if (!alloc_pin(1, &h_doorbell_, &d_doorbell_, "kv_disk doorbell") ||
         !alloc_pin(staging_blocks_, &h_miss_blocks_, &d_miss_blocks_, "kv_disk miss_blocks") ||
         !alloc_pin(staging_blocks_, &h_miss_slots_, &d_miss_slots_, "kv_disk miss_slots") ||
-        !alloc_pin((size_t) staging_blocks_ * 2 * (size_t) half_scale_elems_, &h_stage_scales_, &d_stage_scales_,
-                   "kv_disk stage_scales") ||
+        (fmt_ == kKvInt8 &&
+         !alloc_pin((size_t) staging_blocks_ * 2 * (size_t) half_scale_elems_, &h_stage_scales_, &d_stage_scales_,
+                    "kv_disk stage_scales")) ||
         !alloc_pin(n_layers_, &h_flushed_blocks_, &d_flushed_blocks_, "kv_disk flushed_blocks")) {
         cleanup_on_fail();
         return false;
@@ -197,7 +240,10 @@ bool KvDiskBacking::init(const std::string& dir, int n_layers, int64_t max_block
 
     const size_t flush_buf_bytes = (size_t) kFlushBatchBlocks * kKvDiskPageBytes;
     h_flush_buf_ = static_cast<uint8_t*>(platform::DirectFile::alloc_aligned(flush_buf_bytes));
-    if (h_flush_buf_ != nullptr) actual_bytes_.pageable += flush_buf_bytes;
+    if (h_flush_buf_ != nullptr) {
+        std::memset(h_flush_buf_, 0, flush_buf_bytes);
+        actual_bytes_.pageable += flush_buf_bytes;
+    }
     if (h_flush_buf_ == nullptr) {
         err = "kv_disk: aligned I/O buffer allocation failed";
         cleanup_on_fail();
@@ -272,10 +318,32 @@ void KvDiskBacking::publish_flushed(int layer, int64_t blocks) {
     }
 }
 
+void KvDiskBacking::pack_ring_to_page(const LayerState& L, int64_t slot, uint8_t* dst) const {
+    std::memcpy(dst, L.ring_k + (size_t) slot * (size_t) k_bytes_, (size_t) k_bytes_);
+    std::memcpy(dst + k_bytes_, L.ring_v + (size_t) slot * (size_t) v_bytes_, (size_t) v_bytes_);
+    if (fmt_ == kKvK8V4) {
+        std::memcpy(dst + k_bytes_ + v_bytes_, L.ring_ks + (size_t) slot * (size_t) half_scale_elems_,
+                    (size_t) k_scale_bytes_);
+    }
+}
+
+void KvDiskBacking::unpack_page_to_ring(const LayerState& L, int64_t slot, const uint8_t* src) const {
+    std::memcpy(L.ring_k + (size_t) slot * (size_t) k_bytes_, src, (size_t) k_bytes_);
+    std::memcpy(L.ring_v + (size_t) slot * (size_t) v_bytes_, src + k_bytes_, (size_t) v_bytes_);
+    if (fmt_ == kKvK8V4) {
+        std::memcpy(L.ring_ks + (size_t) slot * (size_t) half_scale_elems_, src + k_bytes_ + v_bytes_,
+                    (size_t) k_scale_bytes_);
+    }
+}
+
 bool KvDiskBacking::register_layer(int layer, int8_t* ring_k, int8_t* ring_v, uint16_t* ring_ks, uint16_t* ring_vs,
                                    std::string& err) {
     if (!initialized_.load(std::memory_order_acquire) || layer < 0 || layer >= n_layers_) {
         err = "kv_disk: invalid layer index for register_layer";
+        return false;
+    }
+    if (fmt_ != kKvInt8) {
+        err = "kv_disk: register_layer is for INT8; use register_layer_packed for K8V4/K8V5";
         return false;
     }
     if (ring_k == nullptr || ring_v == nullptr || ring_ks == nullptr || ring_vs == nullptr) {
@@ -283,8 +351,8 @@ bool KvDiskBacking::register_layer(int layer, int8_t* ring_k, int8_t* ring_v, ui
         return false;
     }
     LayerState& L = layers_[(size_t) layer];
-    L.ring_k = ring_k;
-    L.ring_v = ring_v;
+    L.ring_k = reinterpret_cast<uint8_t*>(ring_k);
+    L.ring_v = reinterpret_cast<uint8_t*>(ring_v);
     L.ring_ks = ring_ks;
     L.ring_vs = ring_vs;
     if (L.registered) {
@@ -295,6 +363,35 @@ bool KvDiskBacking::register_layer(int layer, int8_t* ring_k, int8_t* ring_v, ui
     L.h_v_scale.assign((size_t) max_blocks_ * (size_t) half_scale_elems_, 0);
     actual_bytes_.pageable += (uint64_t) (L.h_k_scale.size() + L.h_v_scale.size()) * sizeof(uint16_t);
     registered_ring_bytes_ += (uint64_t) ring_blocks_ * ((uint64_t) kKvDiskPageBytes + 2ull * (uint64_t) half_scale_bytes_);
+    publish_flushed(layer, 0);
+    L.registered = true;
+    return true;
+}
+
+bool KvDiskBacking::register_layer_packed(int layer, uint8_t* ring_k, uint8_t* ring_v, uint16_t* ring_ks,
+                                          std::string& err) {
+    if (!initialized_.load(std::memory_order_acquire) || layer < 0 || layer >= n_layers_) {
+        err = "kv_disk: invalid layer index for register_layer_packed";
+        return false;
+    }
+    if (fmt_ != kKvK8V4 && fmt_ != kKvK8V5) {
+        err = "kv_disk: register_layer_packed requires K8V4 or K8V5 format";
+        return false;
+    }
+    if (ring_k == nullptr || ring_v == nullptr || (fmt_ == kKvK8V4 && ring_ks == nullptr)) {
+        err = "kv_disk: null host ring pointer";
+        return false;
+    }
+    LayerState& L = layers_[(size_t) layer];
+    L.ring_k = ring_k;
+    L.ring_v = ring_v;
+    L.ring_ks = ring_ks;
+    L.ring_vs = nullptr;
+    const uint64_t ring_blk_bytes = (uint64_t) k_bytes_ + (uint64_t) v_bytes_ + (uint64_t) k_scale_bytes_;
+    if (L.registered) registered_ring_bytes_ -= (uint64_t) ring_blocks_ * ring_blk_bytes;
+    L.h_k_scale.clear();
+    L.h_v_scale.clear();
+    registered_ring_bytes_ += (uint64_t) ring_blocks_ * ring_blk_bytes;
     publish_flushed(layer, 0);
     L.registered = true;
     return true;
@@ -334,13 +431,13 @@ bool KvDiskBacking::flush_committed(int layer, int64_t upto_blocks, std::string&
             const int64_t blk = cur + i;
             const int64_t slot = blk % ring_blocks_;
             uint8_t* dst = h_flush_buf_ + (size_t) i * kKvDiskPageBytes;
-            std::memcpy(dst, L.ring_k + (size_t) slot * (size_t) half_code_bytes_, (size_t) half_code_bytes_);
-            std::memcpy(dst + half_code_bytes_, L.ring_v + (size_t) slot * (size_t) half_code_bytes_,
-                        (size_t) half_code_bytes_);
-            std::memcpy(L.h_k_scale.data() + (size_t) blk * (size_t) half_scale_elems_,
-                        L.ring_ks + (size_t) slot * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
-            std::memcpy(L.h_v_scale.data() + (size_t) blk * (size_t) half_scale_elems_,
-                        L.ring_vs + (size_t) slot * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
+            pack_ring_to_page(L, slot, dst);
+            if (fmt_ == kKvInt8) {
+                std::memcpy(L.h_k_scale.data() + (size_t) blk * (size_t) half_scale_elems_,
+                            L.ring_ks + (size_t) slot * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
+                std::memcpy(L.h_v_scale.data() + (size_t) blk * (size_t) half_scale_elems_,
+                            L.ring_vs + (size_t) slot * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
+            }
         }
         if (!file_.write_all(file_offset(layer, cur), h_flush_buf_, (uint32_t) (n * kKvDiskPageBytes), err)) {
             latch_error(err);
@@ -393,12 +490,14 @@ bool KvDiskBacking::flush_from_stage(int layer, const QsaAttnPools& stage, int64
             return false;
         }
 
-        for (int64_t i = 0; i < n; ++i) {
-            const int64_t blk = b0 + off + i;
-            std::memcpy(L.h_k_scale.data() + (size_t) blk * (size_t) half_scale_elems_,
-                        h_stage_scales_ + (size_t) i * 2 * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
-            std::memcpy(L.h_v_scale.data() + (size_t) blk * (size_t) half_scale_elems_,
-                        h_stage_scales_ + ((size_t) i * 2 + 1) * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
+        if (fmt_ == kKvInt8) {
+            for (int64_t i = 0; i < n; ++i) {
+                const int64_t blk = b0 + off + i;
+                std::memcpy(L.h_k_scale.data() + (size_t) blk * (size_t) half_scale_elems_,
+                            h_stage_scales_ + (size_t) i * 2 * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
+                std::memcpy(L.h_v_scale.data() + (size_t) blk * (size_t) half_scale_elems_,
+                            h_stage_scales_ + ((size_t) i * 2 + 1) * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
+            }
         }
 
         if (!file_.write_all(file_offset(layer, b0 + off), h_stage_codes_, (uint32_t) (n * kKvDiskPageBytes), err)) {
@@ -441,12 +540,14 @@ bool KvDiskBacking::stage_to_device(int layer, const QsaAttnPools& stage, int64_
             latch_error(err);
             return false;
         }
-        for (int64_t i = 0; i < n; ++i) {
-            const int64_t blk = off + i;
-            std::memcpy(h_stage_scales_ + (size_t) i * 2 * (size_t) half_scale_elems_,
-                        L.h_k_scale.data() + (size_t) blk * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
-            std::memcpy(h_stage_scales_ + ((size_t) i * 2 + 1) * (size_t) half_scale_elems_,
-                        L.h_v_scale.data() + (size_t) blk * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
+        if (fmt_ == kKvInt8) {
+            for (int64_t i = 0; i < n; ++i) {
+                const int64_t blk = off + i;
+                std::memcpy(h_stage_scales_ + (size_t) i * 2 * (size_t) half_scale_elems_,
+                            L.h_k_scale.data() + (size_t) blk * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
+                std::memcpy(h_stage_scales_ + ((size_t) i * 2 + 1) * (size_t) half_scale_elems_,
+                            L.h_v_scale.data() + (size_t) blk * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
+            }
         }
         kv_disk_unpack_to_stage(stage, off, n, dev, stream);
         const cudaError_t se = cudaStreamSynchronize(static_cast<cudaStream_t>(stream));
@@ -470,13 +571,13 @@ bool KvDiskBacking::stage_to_device(int layer, const QsaAttnPools& stage, int64_
             const int64_t blk = off + i;
             const int64_t slot = blk % ring_blocks_;
             uint8_t* dst = h_stage_codes_ + (size_t) i * kKvDiskPageBytes;
-            std::memcpy(dst, L.ring_k + (size_t) slot * (size_t) half_code_bytes_, (size_t) half_code_bytes_);
-            std::memcpy(dst + half_code_bytes_, L.ring_v + (size_t) slot * (size_t) half_code_bytes_,
-                        (size_t) half_code_bytes_);
-            std::memcpy(h_stage_scales_ + (size_t) i * 2 * (size_t) half_scale_elems_,
-                        L.ring_ks + (size_t) slot * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
-            std::memcpy(h_stage_scales_ + ((size_t) i * 2 + 1) * (size_t) half_scale_elems_,
-                        L.ring_vs + (size_t) slot * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
+            pack_ring_to_page(L, slot, dst);
+            if (fmt_ == kKvInt8) {
+                std::memcpy(h_stage_scales_ + (size_t) i * 2 * (size_t) half_scale_elems_,
+                            L.ring_ks + (size_t) slot * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
+                std::memcpy(h_stage_scales_ + ((size_t) i * 2 + 1) * (size_t) half_scale_elems_,
+                            L.ring_vs + (size_t) slot * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
+            }
         }
         kv_disk_unpack_to_stage(stage, off, n, dev, stream);
         const cudaError_t se = cudaStreamSynchronize(static_cast<cudaStream_t>(stream));
@@ -513,7 +614,7 @@ bool KvDiskBacking::stage_selected(int layer, const QsaAttnPools& stage, const Q
         return false;
     };
     std::vector<uint32_t> mask((size_t) ((n_blocks + 31) / 32));
-    if (!kv_disk_select_blocks(stage, resident, shapes_, n_blocks, rows, cap, ids, steps, block_mask, stream) ||
+    if (!kv_disk_select_blocks(stage, resident, shapes_, n_blocks, rows, cap, ids, steps, block_mask, stream, fmt_) ||
         cudaMemcpyAsync(mask.data(), block_mask, mask.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost, cs) != cudaSuccess) {
         err = "kv_disk: selecting the blocks to read";
         latch_error(err);
@@ -567,12 +668,12 @@ bool KvDiskBacking::copy_tail_block_to_ring(int layer, const QsaAttnPools& stage
         return false;
     }
     const int64_t slot = block_id % ring_blocks_;
-    std::memcpy(L.ring_k + (size_t) slot * (size_t) half_code_bytes_, h_stage_codes_, (size_t) half_code_bytes_);
-    std::memcpy(L.ring_v + (size_t) slot * (size_t) half_code_bytes_, h_stage_codes_ + half_code_bytes_,
-                (size_t) half_code_bytes_);
-    std::memcpy(L.ring_ks + (size_t) slot * (size_t) half_scale_elems_, h_stage_scales_, (size_t) half_scale_bytes_);
-    std::memcpy(L.ring_vs + (size_t) slot * (size_t) half_scale_elems_, h_stage_scales_ + half_scale_elems_,
-                (size_t) half_scale_bytes_);
+    unpack_page_to_ring(L, slot, h_stage_codes_);
+    if (fmt_ == kKvInt8) {
+        std::memcpy(L.ring_ks + (size_t) slot * (size_t) half_scale_elems_, h_stage_scales_, (size_t) half_scale_bytes_);
+        std::memcpy(L.ring_vs + (size_t) slot * (size_t) half_scale_elems_, h_stage_scales_ + half_scale_elems_,
+                    (size_t) half_scale_bytes_);
+    }
     return true;
 }
 
@@ -591,13 +692,13 @@ bool KvDiskBacking::prepare_decode_pos(int64_t pos, int64_t page_size, bool& rew
                 return false;
             }
             const int64_t slot = blk % ring_blocks_;
-            std::memcpy(L.ring_k + (size_t) slot * (size_t) half_code_bytes_, h_flush_buf_, (size_t) half_code_bytes_);
-            std::memcpy(L.ring_v + (size_t) slot * (size_t) half_code_bytes_, h_flush_buf_ + half_code_bytes_,
-                        (size_t) half_code_bytes_);
-            std::memcpy(L.ring_ks + (size_t) slot * (size_t) half_scale_elems_,
-                        L.h_k_scale.data() + (size_t) blk * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
-            std::memcpy(L.ring_vs + (size_t) slot * (size_t) half_scale_elems_,
-                        L.h_v_scale.data() + (size_t) blk * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
+            unpack_page_to_ring(L, slot, h_flush_buf_);
+            if (fmt_ == kKvInt8) {
+                std::memcpy(L.ring_ks + (size_t) slot * (size_t) half_scale_elems_,
+                            L.h_k_scale.data() + (size_t) blk * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
+                std::memcpy(L.ring_vs + (size_t) slot * (size_t) half_scale_elems_,
+                            L.h_v_scale.data() + (size_t) blk * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
+            }
             std::lock_guard<std::mutex> lk(cnt_mu_);
             counters_.disk_reads += 1;
             counters_.bytes_read += (uint64_t) kKvDiskPageBytes;
@@ -643,6 +744,10 @@ KvDiskDev KvDiskBacking::dev_for_layer(int layer) const {
     d.flushed_blocks = (d_flushed_blocks_ != nullptr && layer >= 0 && layer < n_layers_) ? (d_flushed_blocks_ + layer) : nullptr;
     d.half_code_bytes = half_code_bytes_;
     d.half_scale_bytes = half_scale_bytes_;
+    d.fmt = fmt_;
+    d.k_bytes = k_bytes_;
+    d.v_bytes = v_bytes_;
+    d.k_scale_bytes = k_scale_bytes_;
     return d;
 }
 
@@ -820,10 +925,12 @@ void KvDiskBacking::handle_read_batch(uint32_t layer, uint32_t count) {
                 const uint64_t packed = miss_scratch_[scales_done];
                 const int32_t blk = (int32_t) (packed >> 32);
                 if (!sorted) h_miss_slots_[scales_done] = (int32_t) (packed & 0xFFFFFFFFull);
-                std::memcpy(h_stage_scales_ + (size_t) scales_done * 2 * (size_t) half_scale_elems_,
-                            L.h_k_scale.data() + (size_t) blk * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
-                std::memcpy(h_stage_scales_ + ((size_t) scales_done * 2 + 1) * (size_t) half_scale_elems_,
-                            L.h_v_scale.data() + (size_t) blk * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
+                if (fmt_ == kKvInt8) {
+                    std::memcpy(h_stage_scales_ + (size_t) scales_done * 2 * (size_t) half_scale_elems_,
+                                L.h_k_scale.data() + (size_t) blk * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
+                    std::memcpy(h_stage_scales_ + ((size_t) scales_done * 2 + 1) * (size_t) half_scale_elems_,
+                                L.h_v_scale.data() + (size_t) blk * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
+                }
             }
         }
 

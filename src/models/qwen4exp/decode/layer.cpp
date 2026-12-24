@@ -158,7 +158,19 @@ bool sgf_host_indexer_enabled() {
     const char* v = std::getenv("BASALT_SGF_HOST_INDEXER");
     return v != nullptr && v[0] != '\0' && v[0] != '0';
 }
+int64_t qsa_kv_disk_resident_min_for_rows(int rows) {
+    const QsaShapes s = basalt::kernels::qsa_real_shapes();
+    if (sgf_compact_enabled()) {
+        if (rows <= 1) return basalt::kernels::kKvStreamMinSlots * s.page_size;   // 4,096 cells (1,024 slots > 514 + 32)
+        // Disk resolve treats CLOCK overflow as fatal: cover worst-case rows x 514 blocks + 32 SGF anchor blocks.
+        const int64_t safe_slots = basalt::kernels::kv_stream_window_blocks(s, rows) + 32;
+        return safe_slots * s.page_size;   // 16,576 cells (4,144 slots) for 8-row verify windows
+    }
+    const int64_t need = basalt::kernels::kv_stream_window_blocks(s, rows) * s.page_size;
+    return need > 20480 ? need : 20480;
+}
 int64_t qsa_kv_resident_min_for_rows(int rows) {
+    if (!g_kv_disk_dir.empty()) return qsa_kv_disk_resident_min_for_rows(rows);
     // every block a window's resolves can name, as cells (kv_stream.hpp); main's 20,480 stays the floor, so a
     // width-8 run sizes exactly as it did before the window widened.
     const QsaShapes s = basalt::kernels::qsa_real_shapes();
@@ -226,11 +238,12 @@ uint64_t qsa_state_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t
         (p.mode == 1 && ring_cells == 0 && sgf_host_indexer_enabled())
             ? (uint64_t) p.pooled_rows * s.idx_dim * 4 + 256
             : 0;
-    if (!g_kv_disk_dir.empty() && p.mode == 1 && ring_cells == 0) {
+    if (!g_kv_disk_dir.empty() && p.mode == 1 && ring_cells == 0 &&
+        (fmt == basalt::kernels::kKvInt8 || fmt == basalt::kernels::kKvK8V4 || fmt == basalt::kernels::kKvK8V5)) {
         // Per-layer page-locked circular host ring allocated by qsa_state_init. The shared KvDiskBacking buffers
         // (pinned staging, pageable scale tables and I/O buffers, VRAM index scratch) are added once in memory_plan.
         return (uint64_t) basalt::kernels::kKvDiskDefaultRingBlocks *
-                   basalt::kernels::kv_block_bytes(s, basalt::kernels::kKvInt8) +
+                   basalt::kernels::kv_block_bytes(s, fmt) +
                4 * 256 + host_idx_bytes;
     }
     return (uint64_t) p.pages * basalt::kernels::kv_block_bytes(s, fmt) + 4 * 256 + host_idx_bytes;
@@ -523,12 +536,13 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.kv_disk = nullptr;
     st.kv_disk_layer = -1;
     if (p.mode != 0) {
-        const bool disk_mode = (p.mode == 1 && kv_disk != nullptr && st.kv_int8 && !st.kv_q4 && !st.kv_hybrid && !st.kv_k8v5);
+        const bool disk_mode = (p.mode == 1 && kv_disk != nullptr &&
+                                (st.kv_int8 || st.kv_hybrid || st.kv_k8v5) && !st.kv_q4);
         const int64_t host_blocks = disk_mode ? kv_disk->ring_blocks() : pages;
         const uint64_t hrows = (uint64_t) host_blocks * s.n_head_kv * s.page_size;
         const uint64_t host_idx_bytes = host_idx ? (uint64_t) p.pooled_rows * s.idx_dim * 4 + 256 : 0;
         const uint64_t bytes = disk_mode
-            ? (uint64_t) host_blocks * basalt::kernels::kv_block_bytes(s, basalt::kernels::kKvInt8) + 4 * 256 + host_idx_bytes
+            ? (uint64_t) host_blocks * basalt::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256 + host_idx_bytes
             : qsa_state_host_bytes(g, max_cells, ring_cells);
         uint8_t* h = nullptr;
         uint8_t* d = nullptr;
@@ -549,10 +563,39 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         if (st.kv_k8v5) {
             st.host.k_q80 = hc.take<uint8_t>(hrows * k80_row);
             st.host.v_q51 = hc.take<uint8_t>(hrows * q51_row);
+            if (disk_mode) {
+                st.host.ring_blocks = host_blocks;
+                Cursor hh{h};
+                uint8_t* h_k80 = hh.take<uint8_t>(hrows * k80_row);
+                uint8_t* h_v51 = hh.take<uint8_t>(hrows * q51_row);
+                std::string kerr;
+                if (!kv_disk->register_layer_packed(kv_disk_layer, h_k80, h_v51, nullptr, kerr)) {
+                    basalt::log::error("basalt", "kv_disk: register_layer_packed(%d): %s", kv_disk_layer, kerr.c_str());
+                    qsa_state_release(st);
+                    return 0;
+                }
+                st.kv_disk = kv_disk;
+                st.kv_disk_layer = kv_disk_layer;
+            }
         } else if (st.kv_hybrid) {
             st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
             st.host.k_scale = hc.take<uint16_t>(hrows * (s.head_dim / basalt::kernels::KV_Q8_GROUP));
             st.host.v_q4 = hc.take<uint8_t>(hrows * q4_row);
+            if (disk_mode) {
+                st.host.ring_blocks = host_blocks;
+                Cursor hh{h};
+                int8_t* h_kq = hh.take<int8_t>(hrows * s.head_dim);
+                uint16_t* h_ks = hh.take<uint16_t>(hrows * (s.head_dim / basalt::kernels::KV_Q8_GROUP));
+                uint8_t* h_vq4 = hh.take<uint8_t>(hrows * q4_row);
+                std::string kerr;
+                if (!kv_disk->register_layer_packed(kv_disk_layer, reinterpret_cast<uint8_t*>(h_kq), h_vq4, h_ks, kerr)) {
+                    basalt::log::error("basalt", "kv_disk: register_layer_packed(%d): %s", kv_disk_layer, kerr.c_str());
+                    qsa_state_release(st);
+                    return 0;
+                }
+                st.kv_disk = kv_disk;
+                st.kv_disk_layer = kv_disk_layer;
+            }
         } else if (st.kv_q4) {
             st.host.k_q4 = hc.take<uint8_t>(hrows * q4_row);
             st.host.v_q4 = hc.take<uint8_t>(hrows * q4_row);
