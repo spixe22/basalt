@@ -36,7 +36,7 @@ using namespace detail;
 bool Prefill::Run::Chunk::use_sparse_history(const core::QsaState& st, int64_t gdn_ahead, int stage_mode) const {
     constexpr int64_t kSparseMinPast = 16384;
     constexpr int64_t kSparseMaxT = 16384;
-    if (st.kv_mode != 1 || st.kv_disk != nullptr || st.kv_hybrid || p0 <= 0 || T <= 0) return false;
+    if (st.kv_mode != 1 || st.kv_disk != nullptr || p0 <= 0 || T <= 0) return false;
     const int fmt = core::qsa_kv_format(st);
     if (!basalt::kernels::kv_stage_selected_ready(fmt, s)) return false;
     const int64_t history_pages = (p0 + s.page_size - 1) / s.page_size;
@@ -208,7 +208,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             }
         }
     }
-    const bool bulk_d2h = staged && !disk_kv && m.history_copy != nullptr && !st.kv_hybrid &&
+    const bool bulk_d2h = staged && !disk_kv && m.history_copy != nullptr &&
                           (p0 % s.page_size == 0) && ((p0 + T) % s.page_size == 0);
     const basalt::kernels::KvHostPools* host_w = (disk_kv || bulk_d2h) ? nullptr : &st.host;
     if (m.qsa_bf16) {   // the default int8 / FP16 KV or NVFP4
@@ -221,11 +221,22 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                       host_w, staged ? &m.stage : nullptr, (int) s.n_head_kv);
     } else if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
         basalt::kernels::fwht256_inplace_cuda(m.Vc, T * s.n_head_kv, m.cs);
+        basalt::kernels::KvHostPools hk{}, hv{}, sk{}, sv{};
+        if (host_w != nullptr && host_w->present()) {
+            hk.k_q = host_w->k_q; hk.v_q = host_w->k_q; hk.k_scale = host_w->k_scale; hk.v_scale = host_w->k_scale;
+            hv.k_q4 = host_w->v_q4; hv.v_q4 = host_w->v_q4;
+        }
+        if (staged) {
+            sk.k_q = m.stage.k_q; sk.v_q = m.stage.k_q; sk.k_scale = m.stage.k_scale; sk.v_scale = m.stage.k_scale;
+            sv.k_q4 = m.stage.v_q4; sv.v_q4 = m.stage.v_q4;
+        }
         kv_append(m.Kc, m.Kc, T, p0, st.page_table, s.page_size, nullptr, nullptr,
-                  st.k_q, st.k_q, st.k_scale, st.k_scale, m.cs, nullptr,   // mode 0: no host mirror
-                  staged ? &m.stage : nullptr, (int) s.n_head_kv);
+                  st.k_q, st.k_q, st.k_scale, st.k_scale, m.cs,
+                  (host_w != nullptr && host_w->present()) ? &hk : nullptr,
+                  staged ? &sk : nullptr, (int) s.n_head_kv);
         basalt::kernels::kv_append_q4(st.v_q4, st.v_q4, st.page_table, p0, T, m.Vc, m.Vc, s, m.cs,
-                                      nullptr, staged ? &m.stage : nullptr);
+                                      (host_w != nullptr && host_w->present()) ? &hv : nullptr,
+                                      staged ? &sv : nullptr);
     } else {
         if (st.kv_rot) {   // rotated K and V (kv_q4.hpp), the queries below too, the output back
             basalt::kernels::fwht256_inplace_cuda(m.Kc, T * s.n_head_kv, m.cs);

@@ -216,10 +216,11 @@ uint64_t qsa_state_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     if (p.mode == 0) return 0;
-    // the state's format as qsa_state_init sets it (a hybrid K8V4 state never streams)
+    // the state's format as qsa_state_init sets it
     const int fmt = g_kv_k8v5 ? basalt::kernels::kKvK8V5
+                  : (g_kv_hybrid && ring_cells <= 0) ? basalt::kernels::kKvK8V4
                   : g_kv_q4   ? basalt::kernels::kKvQ4
-                  : g_kv_int8 ? basalt::kernels::kKvInt8
+                  : (g_kv_int8 || (g_kv_hybrid && ring_cells > 0)) ? basalt::kernels::kKvInt8
                               : basalt::kernels::kKvF16;
     const uint64_t host_idx_bytes =
         (p.mode == 1 && ring_cells == 0 && sgf_host_indexer_enabled())
@@ -271,12 +272,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.kv_q4 = g_kv_q4;
     st.kv_fp4 = g_kv_q4 && g_kv_fp4;
     // Hybrid K8V4, main layers only (the drafter's state is created with the globals toggled to INT8 -
-    // core/mtp/load.cpp). Streamed mode is refused outright; program/cli/options.cpp validates it too, this is the backstop.
+    // core/mtp/load.cpp). Streamed mode (p.mode == 1) is now supported via kKvK8V4.
     if (g_kv_hybrid && ring_cells <= 0) {
-        if (p.mode == 1) {
-            basalt::log::error("basalt", "hybrid K8V4 KV does not support --kv-resident streaming");
-            return 0;
-        }
         st.kv_hybrid = true;
         st.kv_int8 = false;
         st.kv_q4 = false;
@@ -552,6 +549,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         if (st.kv_k8v5) {
             st.host.k_q80 = hc.take<uint8_t>(hrows * k80_row);
             st.host.v_q51 = hc.take<uint8_t>(hrows * q51_row);
+        } else if (st.kv_hybrid) {
+            st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
+            st.host.k_scale = hc.take<uint16_t>(hrows * (s.head_dim / basalt::kernels::KV_Q8_GROUP));
+            st.host.v_q4 = hc.take<uint8_t>(hrows * q4_row);
         } else if (st.kv_q4) {
             st.host.k_q4 = hc.take<uint8_t>(hrows * q4_row);
             st.host.v_q4 = hc.take<uint8_t>(hrows * q4_row);

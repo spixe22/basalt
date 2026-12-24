@@ -140,7 +140,7 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu)
 
 const char* kv_streaming_error(const std::string& kv, int64_t resident) {
     if (resident < 0) return "--kv-resident must be >= 0";
-    if (kv == "k8v4" && resident > 0) return "--kv k8v4 does not support --kv-resident streaming (yet)";
+    (void) kv;
     return nullptr;
 }
 

@@ -71,11 +71,27 @@ __host__ __device__ Runs runs_q4(const QsaAttnPools& slots, const KvHostPools& h
     return r;
 }
 
+// Hybrid K8V4 pool runs: INT8 K codes, INT8 K FP16 scales, and rotated Q4_0 V blocks (host and device callers).
+__host__ __device__ Runs runs_k8v4(const QsaAttnPools& slots, const KvHostPools& host, const QsaShapes& s) {
+    const int rows = (int) (s.n_head_kv * s.page_size);
+    const int k_codes = rows * (int) s.head_dim;
+    const int k_scales = rows * (int) (s.head_dim / KV_Q8_GROUP) * 2;
+    const int v_bytes = rows * (int) (s.head_dim / QK4_0) * (int) sizeof(block_q4_0);
+    Runs r{};
+    r.src[0] = (const uint8_t*) host.k_q;     r.dst[0] = (uint8_t*) slots.k_q;     r.len[0] = k_codes;
+    r.src[1] = (const uint8_t*) host.k_scale; r.dst[1] = (uint8_t*) slots.k_scale; r.len[1] = k_scales;
+    r.src[2] = (const uint8_t*) host.v_q4;    r.dst[2] = (uint8_t*) slots.v_q4;    r.len[2] = v_bytes;
+    r.n = 3;
+    return r;
+}
+
 Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const QsaShapes& s) {
     const int rows = (int) (s.n_head_kv * s.page_size);
     Runs r{};
     if (fmt == kKvK8V5) {
         r = runs_k8v5(slots, host, s);
+    } else if (fmt == kKvK8V4) {
+        r = runs_k8v4(slots, host, s);
     } else if (fmt == kKvQ4) {
         r = runs_q4(slots, host, s);
     } else if (fmt == kKvInt8) {
@@ -265,6 +281,7 @@ __global__ void copy_seg_kernel(QsaSegTable t, QsaShapes s) {
     const QsaSegSlot& sl = t.slots[sg.slot];
     if (sl.map.ctl == nullptr) return;
     const Runs r = sl.k_q80 != nullptr ? runs_k8v5(sl.pools(), sl.host, s)
+                   : (sl.k_q != nullptr && sl.v_q4 != nullptr) ? runs_k8v4(sl.pools(), sl.host, s)
                    : sl.k_q4 != nullptr ? runs_q4(sl.pools(), sl.host, s)
                                         : runs_int8(sl.pools(), sl.host, s);
     copy_misses(sl.map, r, blockIdx.x, gridDim.x);
@@ -292,6 +309,9 @@ __global__ void ring_kernel(int32_t* table, long long n_blocks, long long n_slot
 uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
     const uint64_t rows = (uint64_t) (s.n_head_kv * s.page_size);
     if (fmt == kKvK8V5) return rows * kv_k8v5_bytes_per_head((int) s.head_dim);
+    if (fmt == kKvK8V4)
+        return rows * ((uint64_t) s.head_dim + (uint64_t) (s.head_dim / KV_Q8_GROUP) * 2 +
+                       kv_q4_bytes_per_head((int) s.head_dim));
     if (fmt == kKvQ4) return rows * kv_q4_bytes_per_head((int) s.head_dim) * 2;
     return fmt == kKvInt8 ? rows * (uint64_t) s.head_dim * 2 + rows * (uint64_t) (s.head_dim / KV_Q8_GROUP) * 2 * 2
                 : rows * (uint64_t) s.head_dim * 2 * 2;
@@ -582,10 +602,10 @@ cudaError_t mark_selected_pages(const int32_t* ids, const int32_t* steps, int64_
 }  // namespace
 
 bool kv_stage_selected_ready(int fmt, const QsaShapes& s) {
-    if (fmt != kKvF16 && fmt != kKvInt8 && fmt != kKvQ4 && fmt != kKvK8V5) return false;
+    if (fmt != kKvF16 && fmt != kKvInt8 && fmt != kKvQ4 && fmt != kKvK8V5 && fmt != kKvK8V4) return false;
     if (s.page_size <= 0 || s.n_head_kv <= 0 || s.head_dim <= 0) return false;
-    if (fmt == kKvInt8 && (s.head_dim % KV_Q8_GROUP) != 0) return false;
-    if (fmt == kKvQ4 && (s.head_dim % QK4_0) != 0) return false;
+    if ((fmt == kKvInt8 || fmt == kKvK8V4) && (s.head_dim % KV_Q8_GROUP) != 0) return false;
+    if ((fmt == kKvQ4 || fmt == kKvK8V4) && (s.head_dim % QK4_0) != 0) return false;
     if (fmt == kKvK8V5 && (s.head_dim % K8V5_BLOCK) != 0) return false;
     const Runs planes = runs_of(QsaAttnPools{}, KvHostPools{}, fmt, s);
     const int64_t rows_per_page = s.n_head_kv * s.page_size;
