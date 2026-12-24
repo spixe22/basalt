@@ -156,14 +156,17 @@ __device__ bool resolve_part(const KvStreamMap& m, const int32_t* __restrict__ i
     if (!s_last) return false;
     __threadfence();   // the other blocks' stores are visible below; they are read past L1 (__ldcg)
     // 2. one victim per miss: a clock sweep from the hand. A slot this call uses (stamp == epoch) is never taken;
-    //    a referenced one loses its bit as the hand passes it and is taken on the next pass.
+    //    SGF anchor blocks (first 32 blocks = 128 sink tokens) stay pinned in VRAM whenever n > 64;
+    //    a referenced slot loses its bit as the hand passes it and is taken on the next pass.
     const int raw_need = __ldcg(&m.ctl[10]), n = (int) m.n_slots;
     const int need = raw_need < n ? raw_need : n;
     int hand = m.ctl[1], got = 0;
     for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
         const int j = (int) (((long long) hand + threadIdx.x) % n);
+        const int32_t cur_blk = m.slot_block[j];
+        const bool anchor = (cur_blk >= 0 && cur_blk < 32 && n > 64);
         const bool mine = __ldcg(&m.slot_stamp[j]) == epoch;
-        const bool cand = !mine && (m.slot_block[j] < 0 || __ldcg(&m.slot_ref[j]) == 0);
+        const bool cand = !mine && !anchor && (cur_blk < 0 || __ldcg(&m.slot_ref[j]) == 0);
         int total = 0;
         const int rank = block_scan(cand ? 1 : 0, warp_sums, total);
         const int want = need - got;

@@ -1,4 +1,5 @@
 // src/models/qwen4exp/decode/layer.cpp - the QSA layer's state: KV layout and pools, prompt layout, cell copy, attention pools.
+#include <cstdlib>
 #include "basalt/core/device_copy.hpp"
 #include "layer_internal.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
@@ -148,10 +149,27 @@ const std::string& qsa_kv_disk_dir() { return g_kv_disk_dir; }
 // main sized the streamed minimum for 8-row windows; the start sets the run's own width with the KV flags.
 void qsa_set_kv_window_rows(int rows) { g_kv_window_rows = rows > 0 ? rows : 8; }
 int qsa_kv_window_rows() { return g_kv_window_rows; }
+// TurboLab SGF-Compact & UVA Host-Indexer toggles for streamed QSA layers.
+bool sgf_compact_enabled() {
+    const char* v = std::getenv("BASALT_SGF_COMPACT");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+bool sgf_host_indexer_enabled() {
+    const char* v = std::getenv("BASALT_SGF_HOST_INDEXER");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
 int64_t qsa_kv_resident_min_for_rows(int rows) {
     // every block a window's resolves can name, as cells (kv_stream.hpp); main's 20,480 stays the floor, so a
     // width-8 run sizes exactly as it did before the window widened.
     const QsaShapes s = basalt::kernels::qsa_real_shapes();
+    if (sgf_compact_enabled()) {
+        // Safe SGF-Compact floor: 4,096 cells (1,024 slots) for single-token decode (rows <= 1),
+        // and 8,192 cells (2,048 slots) for speculative verify windows (DFlash2/MTP) so overlapping
+        // multi-query selections never overflow CLOCK residency at 55k-262k context.
+        const int64_t min_slots = rows <= 1 ? basalt::kernels::kKvStreamMinSlots
+                                            : basalt::kernels::kKvStreamMinSlots * 2;
+        return min_slots * s.page_size;
+    }
     const int64_t need = basalt::kernels::kv_stream_window_blocks(s, rows) * s.page_size;
     return need > 20480 ? need : 20480;
 }
@@ -203,14 +221,18 @@ uint64_t qsa_state_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t
                   : g_kv_q4   ? basalt::kernels::kKvQ4
                   : g_kv_int8 ? basalt::kernels::kKvInt8
                               : basalt::kernels::kKvF16;
+    const uint64_t host_idx_bytes =
+        (p.mode == 1 && ring_cells == 0 && sgf_host_indexer_enabled())
+            ? (uint64_t) p.pooled_rows * s.idx_dim * 4 + 256
+            : 0;
     if (!g_kv_disk_dir.empty() && p.mode == 1 && ring_cells == 0) {
         // Per-layer page-locked circular host ring allocated by qsa_state_init. The shared KvDiskBacking buffers
         // (pinned staging, pageable scale tables and I/O buffers, VRAM index scratch) are added once in memory_plan.
         return (uint64_t) basalt::kernels::kKvDiskDefaultRingBlocks *
                    basalt::kernels::kv_block_bytes(s, basalt::kernels::kKvInt8) +
-               4 * 256;
+               4 * 256 + host_idx_bytes;
     }
-    return (uint64_t) p.pages * basalt::kernels::kv_block_bytes(s, fmt) + 4 * 256;
+    return (uint64_t) p.pages * basalt::kernels::kv_block_bytes(s, fmt) + 4 * 256 + host_idx_bytes;
 }
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
@@ -229,7 +251,8 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     if (p.mode == 1) n += basalt::kernels::kv_stream_map_bytes(p.slots) + 6 * 16;   // the residency map
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
     n += (uint64_t) s.idx_dim * 4;                                             // dead
-    if (!elastic) n += (uint64_t) p.pooled_rows * s.idx_dim * 4;               // pooled
+    const bool host_idx = (p.mode == 1 && ring_cells == 0 && sgf_host_indexer_enabled());
+    if (!elastic && !host_idx) n += (uint64_t) p.pooled_rows * s.idx_dim * 4;  // pooled
     n += 16;                                                                   // block_pos
     if (with_rope && !elastic) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;   // cos + sin tables
     n += basalt::kernels::qsa_step_bytes();                                    // counts
@@ -474,7 +497,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
     st.idx_pooled_rows = p.pooled_rows;
-    if (!elastic) {
+    const bool host_idx = (p.mode == 1 && ring_cells == 0 && sgf_host_indexer_enabled());
+    if (!elastic && !host_idx) {
         st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
         st.idx_pooled_stride = s.idx_dim;
     }
@@ -505,8 +529,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         const bool disk_mode = (p.mode == 1 && kv_disk != nullptr && st.kv_int8 && !st.kv_q4 && !st.kv_hybrid && !st.kv_k8v5);
         const int64_t host_blocks = disk_mode ? kv_disk->ring_blocks() : pages;
         const uint64_t hrows = (uint64_t) host_blocks * s.n_head_kv * s.page_size;
+        const uint64_t host_idx_bytes = host_idx ? (uint64_t) p.pooled_rows * s.idx_dim * 4 + 256 : 0;
         const uint64_t bytes = disk_mode
-            ? (uint64_t) host_blocks * basalt::kernels::kv_block_bytes(s, basalt::kernels::kKvInt8) + 4 * 256
+            ? (uint64_t) host_blocks * basalt::kernels::kv_block_bytes(s, basalt::kernels::kKvInt8) + 4 * 256 + host_idx_bytes
             : qsa_state_host_bytes(g, max_cells, ring_cells);
         uint8_t* h = nullptr;
         uint8_t* d = nullptr;
@@ -554,6 +579,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         } else {
             st.host.k_pool = hc.take<uint16_t>(hrows * s.head_dim);
             st.host.v_pool = hc.take<uint16_t>(hrows * s.head_dim);
+        }
+        if (host_idx) {
+            st.idx_pooled = hc.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
+            st.idx_pooled_stride = s.idx_dim;
         }
     }
     // THE ROPE TABLE IS BUILT ON THE HOST IN FLOAT64 and uploaded once, because the reference computes its
