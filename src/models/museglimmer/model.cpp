@@ -36,20 +36,22 @@ constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeNvfp4Planes = 45;
 
-// --kv's word as the cache format (the adapter checked it: fp16, fp8, int8 or nvfp4)
+// --kv's word as the cache format (the adapter checked it: fp16, fp8, int8, nvfp4 or k8v4)
 KvType kv_type_of(const std::string& kv) {
-    return kv == "fp8" ? KvType::F8 : kv == "int8" ? KvType::I8 : kv == "nvfp4" ? KvType::N4 : KvType::F16;
+    return kv == "fp8" ? KvType::F8 : kv == "int8" ? KvType::I8 : kv == "nvfp4" ? KvType::N4 : kv == "k8v4" ? KvType::K8V4 : KvType::F16;
 }
 
-// A cell of a window layer (`window`) or a global one under --kv `kv`
-uint64_t cell_bytes(const Geometry& g, KvType kv, bool window) { return (uint64_t) kv_cell_bytes(layer_kv(kv, window), g.n_kv, g.hd); }
+// A cell of a window layer (`window`) or a global one under --kv `kv` (K and V sizes differ for K8V4)
+uint64_t cell_bytes_k(const Geometry& g, KvType kv, bool window) { return (uint64_t) kv_k_cell_bytes(layer_kv(kv, window), g.n_kv, g.hd); }
+uint64_t cell_bytes_v(const Geometry& g, KvType kv, bool window) { return (uint64_t) kv_v_cell_bytes(layer_kv(kv, window), g.n_kv, g.hd); }
 
 // One conversation's device caches and fixed region at `context` positions.
 uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter, int rows, bool kv_host_vmm = false) {
     uint64_t n = pool_fixed_bytes(g, drafter, rows);
     for (int l = 0; l < g.n_layers; ++l) {
         if (kv_host_vmm && !g.swa[(size_t) l]) continue;
-        n += 2 * cell_bytes(g, kv, g.swa[(size_t) l]) * (g.swa[(size_t) l] ? (uint64_t) ring_cells(g) : (uint64_t) context);
+        n += (cell_bytes_k(g, kv, g.swa[(size_t) l]) + cell_bytes_v(g, kv, g.swa[(size_t) l])) *
+             (g.swa[(size_t) l] ? (uint64_t) ring_cells(g) : (uint64_t) context);
     }
     return n;
 }
@@ -57,7 +59,7 @@ uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter,
 uint64_t conv_host_bytes(const Geometry& g, int64_t context, KvType kv) {
     uint64_t n = 0;
     for (int l = 0; l < g.n_layers; ++l)
-        if (!g.swa[(size_t) l]) n += 2 * cell_bytes(g, kv, false) * (uint64_t) context;
+        if (!g.swa[(size_t) l]) n += (cell_bytes_k(g, kv, false) + cell_bytes_v(g, kv, false)) * (uint64_t) context;
     return n;
 }
 
@@ -77,8 +79,8 @@ void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
     ring_cap = ring_cells(g);
     for (int l = l0; l < (l1 < 0 ? g.n_layers : l1); ++l) {
         std::vector<uint64_t>& to = g.swa[(size_t) l] ? ring : full;
-        to.push_back(cell_bytes(g, kv, g.swa[(size_t) l]));
-        to.push_back(cell_bytes(g, kv, g.swa[(size_t) l]));
+        to.push_back(cell_bytes_k(g, kv, g.swa[(size_t) l]));
+        to.push_back(cell_bytes_v(g, kv, g.swa[(size_t) l]));
     }
 }
 
@@ -695,7 +697,7 @@ uint64_t MuseGlimmerModel::host_position_bytes(int card) const {
     const Geometry& g = pack_.geo;
     uint64_t n = 0;
     for (int l = 0; l < g.n_layers; ++l)
-        if (!g.swa[(size_t) l] && (card < 0 || card_of(l) == card)) n += 2 * cell_bytes(g, kv_, false);
+        if (!g.swa[(size_t) l] && (card < 0 || card_of(l) == card)) n += cell_bytes_k(g, kv_, false) + cell_bytes_v(g, kv_, false);
     return n;
 }
 
@@ -799,7 +801,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.workspace = shared;
     c.kv_full = conv;
     for (int l = 0; l < g.n_layers; ++l)
-        if (!g.swa[(size_t) l] && !kv_host_vmm) c.kv_per_token += 2 * cell_bytes(g, kv, false);
+        if (!g.swa[(size_t) l] && !kv_host_vmm) c.kv_per_token += cell_bytes_k(g, kv, false) + cell_bytes_v(g, kv, false);
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
     } else if (c.weights > c.free) {

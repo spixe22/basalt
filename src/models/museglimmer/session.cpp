@@ -236,11 +236,13 @@ bool Session::init(std::string& err) {
                 c.v = ring_at[ring_next++];
                 c.cs = c.vcs = ring_cs;
             } else {
-                const int64_t cb = (int64_t) full[full_next];
+                const int64_t k_cb = (int64_t) full[full_next];
+                const int64_t v_cb = (int64_t) full[full_next + 1];
                 c.cap = m_.context();
                 c.k = full_at[full_next++];
                 c.v = full_at[full_next++];
-                c.cs = c.vcs = full_cs ? full_cs : cb;
+                c.cs = full_cs ? full_cs : k_cb;
+                c.vcs = full_cs ? full_cs : v_cb;
             }
         }
         pooled.set_unmapped(kSessionGraphs);   // what a running slot takes from the pool at least, its window graphs counted in it
@@ -277,6 +279,25 @@ bool Session::init(std::string& err) {
     else if (ok && ds_) pinned_.push_back(tree_h_);
     for (cudaEvent_t& e : stage_ev_)
         if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;
+    if (ok && quest_config().enabled && !m_.cut().split()) {
+        quest_max_blocks_ = std::min<int64_t>(kSparseMaxBlocks, (m_.context() + kSparseBlock - 1) / kSparseBlock);
+        const size_t qbytes = (size_t) quest_max_blocks_ * (size_t) g_.n_kv * kHeadDim * sizeof(uint16_t);
+        quest_kmin_.assign((size_t) g_.n_layers, nullptr);
+        quest_kmax_.assign((size_t) g_.n_layers, nullptr);
+        for (int l = 0; l < g_.n_layers && ok; ++l) {
+            if (g_.swa[(size_t) l]) continue;
+            quest_kmin_[(size_t) l] = alloc(qbytes, ok);
+            quest_kmax_[(size_t) l] = alloc(qbytes, ok);
+            if (ok) {
+                cudaMemset(quest_kmin_[(size_t) l], 0, qbytes);
+                cudaMemset(quest_kmax_[(size_t) l], 0, qbytes);
+            }
+        }
+        quest_scores_ = static_cast<float*>(alloc((size_t) quest_max_blocks_ * sizeof(float), ok));
+        quest_sel_ = static_cast<int32_t*>(alloc((size_t) kSparseMaxSelected * sizeof(int32_t), ok));
+        quest_count_ = static_cast<int32_t*>(alloc(sizeof(int32_t), ok));
+        if (ok) cudaMemset(quest_count_, 0, sizeof(int32_t));
+    }
     if (!ok) {
         cudaGetLastError();
         err = "out of device memory for the session";

@@ -48,14 +48,25 @@ inline size_t rope_hi_floats(int hd, int64_t positions) { return (size_t) ((posi
 /// scale per 64 channels (the group's largest |value| / 127, the codes rounded to nearest even against it). N4: NVFP4 as
 /// Meta publishes the KV cache: E2M1 codes, an E4M3 scale per 16 channels (the group's largest |value| / 6 rounded to
 /// E4M3), no tensor scale; used by the global layers only (layer_kv), the window layers' rings stay fp16.
-enum class KvType : int { F16 = 0, F8 = 1, I8 = 2, N4 = 3 };
+/// K8V4: hybrid (I8 keys + N4 values) on global layers only; window layers stay fp16.
+enum class KvType : int { F16 = 0, F8 = 1, I8 = 2, N4 = 3, K8V4 = 4 };
 /// --kv's word for the format.
 constexpr const char* kv_name(KvType t) {
-    return t == KvType::F8 ? "fp8" : t == KvType::I8 ? "int8" : t == KvType::N4 ? "nvfp4" : "fp16";
+    return t == KvType::F8 ? "fp8" : t == KvType::I8 ? "int8" : t == KvType::N4 ? "nvfp4" : t == KvType::K8V4 ? "k8v4" : "fp16";
 }
-/// The format a layer's cells take under --kv `t`: N4 is a hybrid (the sliding-window layers keep fp16), the others apply to
-/// every layer.
-constexpr KvType layer_kv(KvType t, bool window) { return t == KvType::N4 && window ? KvType::F16 : t; }
+/// The format a layer's cells take under --kv `t`: N4 and K8V4 are hybrids (the sliding-window layers keep fp16).
+constexpr KvType layer_kv(KvType t, bool window) {
+    return (t == KvType::N4 || t == KvType::K8V4) && window ? KvType::F16 : t;
+}
+/// The format of a layer's K plane and V plane.
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr KvType k_kv(KvType t) { return t == KvType::K8V4 ? KvType::I8 : t; }
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr KvType v_kv(KvType t) { return t == KvType::K8V4 ? KvType::N4 : t; }
 /// Bytes of one code (I8, F8) or value (F16).
 #if defined(__CUDACC__)
 __host__ __device__
@@ -65,15 +76,24 @@ constexpr int kKvGroup = 64;   ///< I8: channels a scale
 constexpr int kKvGroup4 = 16;  ///< N4: channels an E4M3 scale
 /// Bytes of a cell (one position's keys, or values, of n_kv heads of hd): the codes [n_kv][hd], then for I8 the scales
 /// [n_kv][hd / kKvGroup] (fp16), padded to 16 bytes. N4: the packed codes [n_kv][hd / 2] (channel 2i in byte i's low
-/// nibble), then the scales [n_kv][hd / 16] (E4M3 bytes), padded to 16 bytes.
+/// nibble), then the scales [n_kv][hd / 16] (E4M3 bytes), padded to 16 bytes. For K8V4 this returns the K cell size (I8).
 #if defined(__CUDACC__)
 __host__ __device__
 #endif
 constexpr int64_t kv_cell_bytes(KvType t, int n_kv, int hd) {
-    return t == KvType::I8   ? ((int64_t) n_kv * hd + (int64_t) n_kv * (hd / kKvGroup) * 2 + 15) / 16 * 16
+    return t == KvType::I8 || t == KvType::K8V4
+               ? ((int64_t) n_kv * hd + (int64_t) n_kv * (hd / kKvGroup) * 2 + 15) / 16 * 16
            : t == KvType::N4 ? ((int64_t) n_kv * (hd / 2 + hd / kKvGroup4) + 15) / 16 * 16
                              : (int64_t) n_kv * hd * kv_elem_bytes(t);
 }
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr int64_t kv_k_cell_bytes(KvType t, int n_kv, int hd) { return kv_cell_bytes(k_kv(t), n_kv, hd); }
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr int64_t kv_v_cell_bytes(KvType t, int n_kv, int hd) { return kv_cell_bytes(v_kv(t), n_kv, hd); }
 
 /// One conversation's caches of a layer: [cap][n_kv][hd] each, position p in cell p % cap (a window layer's ring; a global
 /// layer's cap is its context, so the cell is the position).
@@ -158,7 +178,36 @@ struct Attn {
     float* stq_inv = nullptr;            ///< StqDecodeScratch::act_inv (stride stq_T rows)
     int stq_r0 = 0;                      ///< first row index inside stq_T (for attn_rows chunking)
     int stq_T = 0;                       ///< total rows T of the enclosing decode window
+    const int32_t* sparse_blocks = nullptr; ///< optional Quest selected 64-tok block indices (global layers only)
+    const int32_t* sparse_count = nullptr;  ///< device count of selected blocks (0 => exact dense fallback)
+    bool sparse_compact = false;            ///< true when sparse blocks are staged contiguously at dst[0..n_sel*64)
 };
+
+// ---- Quest-style sparse block selection for global layers (CUDA-graph-safe) -------------------------------------------
+constexpr int kSparseBlock = 64;
+constexpr int kSparseTilesPerBlock = kSparseBlock / 16;
+constexpr int kSparseMaxBlocks = 16384;
+constexpr int kSparseMaxSelected = 2048;
+
+struct QuestConfig {
+    bool enabled = false;
+    int topk = 128;        ///< middle blocks selected by Quest upper-bound score (128 * 64 = 8,192 tokens)
+    int anchors = 2;       ///< always-kept leading anchor blocks (2 * 64 = 128 tokens)
+    int recent = 32;       ///< always-kept trailing local blocks (32 * 64 = 2,048 tokens)
+    int min_blocks = 256;  ///< fall back to exact dense below this length (256 * 64 = 16,384 tokens)
+};
+const QuestConfig& quest_config();
+void quest_update_prefill(const SegKv& kv, KvType kv_type, LayerShape sh, int64_t pos0, int rows,
+                          void* k_min, void* k_max, int64_t max_blocks, void* stream);
+void quest_update_decode(const SegKv& kv, KvType kv_type, LayerShape sh, const int32_t* pos_dev, const int32_t* tree, int rows,
+                         void* k_min, void* k_max, int64_t max_blocks, void* stream);
+void quest_select_blocks(const float* q, int rows, const int32_t* pos_dev, LayerShape sh,
+                         const void* k_min, const void* k_max, int64_t max_blocks,
+                         const QuestConfig& cfg, float* scores, int32_t* sel_blocks, int32_t* sel_count, void* stream);
+void stage_host_kv_sparse(const void* k_src, const void* v_src, void* k_dst, void* v_dst,
+                          int64_t k_cb, int64_t v_cb, int64_t max_cells,
+                          const int32_t* pos_dev, int rows,
+                          const int32_t* sel_blocks, const int32_t* sel_count, void* stream);
 /// A tree window's kept path into place: in every layer's caches (`n` layers, k and v), the cell of position w0 + path[k]
 /// copied to the cell of w0 + k for k = 1 .. len - 1 in order (path[k] >= k and rising, so no source is overwritten
 /// before it is read).
@@ -166,7 +215,8 @@ constexpr int kTreeLayers = 64;
 struct TreeCompact {
     SegKv c[kTreeLayers];
     int n = 0;
-    int32_t cell_bytes[kTreeLayers] = {};   ///< each layer's kv_cell_bytes
+    int32_t cell_bytes[kTreeLayers] = {};   ///< each layer's K kv_cell_bytes
+    int32_t v_cell_bytes[kTreeLayers] = {}; ///< each layer's V kv_cell_bytes (0 -> cell_bytes)
     int64_t w0 = 0;
     int32_t path[64];
     int len = 0;
@@ -181,7 +231,8 @@ struct StageHostKv {
     const void* v_src = nullptr;
     void* k_dst = nullptr;
     void* v_dst = nullptr;
-    int64_t cell_bytes = 0;   ///< multiple of 16
+    int64_t cell_bytes = 0;   ///< K cell bytes, multiple of 16
+    int64_t v_cell_bytes = 0; ///< V cell bytes (0 -> cell_bytes), multiple of 16
     const int32_t* pos = nullptr;
     int rows = 0;
     const int32_t* tree = nullptr;

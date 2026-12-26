@@ -119,14 +119,15 @@ __device__ __forceinline__ void stage_kv_to_fp16_body(const uint8_t* __restrict_
     const uint8_t* src = (by ? v_in : k_in) + cell * (by ? v_cs : k_cs);
     __half* dst = (by ? v_out : k_out) + ch * HD + 8 * g8;
     uint4 out;
-    if constexpr (KF == (int) KvType::F16) {
+    const KvType pt = by ? v_kv((KvType) KF) : k_kv((KvType) KF);
+    if (pt == KvType::F16) {
         out = *reinterpret_cast<const uint4*>(src + h * HD * 2 + 16 * g8);
-    } else if constexpr (KF == (int) KvType::N4) {
+    } else if (pt == KvType::N4) {
         constexpr int kRowB = HD / 2;
         const uint32_t codes = *reinterpret_cast<const uint32_t*>(src + h * kRowB + 4 * g8);
         const uint8_t sc = src[n_kv * kRowB + h * (HD / kKvGroup4) + (g8 >> 1)];
         out = kv4_decode8(codes, sc);
-    } else if constexpr (KF == (int) KvType::F8) {
+    } else if (pt == KvType::F8) {
         const uint2 w2 = *reinterpret_cast<const uint2*>(src + h * HD + 8 * g8);
         const __half2 a0 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.x & 0xffffu), __NV_E4M3));
         const __half2 a1 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.x >> 16), __NV_E4M3));
@@ -198,8 +199,9 @@ struct Cfg {
     // a raw stage (int8, E4M3): the keys' codes, the values' codes, then (int8) each row's 16 bytes of scales
     // (NVFP4: a row's codes are HD / 2 bytes, and like int8 each row takes 16 bytes of scales: 8 a head)
     static constexpr int kRowB = KF == (int) KvType::N4 ? HD / 2 : HD;
-    static constexpr int kRawCodes = 2 * kKeys * kRowB;
-    static constexpr int kRaw = kRawCodes + (KF == (int) KvType::I8 || KF == (int) KvType::N4 ? 2 * kKeys * 16 : 0);
+    static constexpr int kVRowB = (KF == (int) KvType::N4 || KF == (int) KvType::K8V4) ? HD / 2 : HD;
+    static constexpr int kRawCodes = kKeys * kRowB + kKeys * kVRowB;
+    static constexpr int kRaw = kRawCodes + (KF == (int) KvType::I8 || KF == (int) KvType::N4 || KF == (int) KvType::K8V4 ? 2 * kKeys * 16 : 0);
     static constexpr int kRawAt = kStages * kStage;
     static constexpr int kBarAt = kRawAt + (kDirect ? 0 : kRawStages * kRaw);
     static constexpr size_t smem() { return (size_t) kBarAt + (2 * kStages + kRawStages) * 8; }   // then the barriers
@@ -283,7 +285,7 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
             bar_expect(rfull + r, C::kRaw);
             tma3(raw, &a.kmap, 0, h, c0, rfull + r);
             tma3(raw + kKeys * C::kRowB, &a.vmap, 0, h, c0, rfull + r);
-            if constexpr (KF == (int) KvType::I8 || KF == (int) KvType::N4) {
+            if constexpr (KF == (int) KvType::I8 || KF == (int) KvType::N4 || KF == (int) KvType::K8V4) {
                 tma2(raw + C::kRawCodes, &a.ksmap, 0, c0, rfull + r);
                 tma2(raw + C::kRawCodes + kKeys * 16, &a.vsmap, 0, c0, rfull + r);
             }
@@ -297,6 +299,29 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
                 if constexpr (KF == (int) KvType::N4) {   // the row's 4 code bytes of piece c, its group's scale byte
                     out = kv4_decode8(*reinterpret_cast<const uint32_t*>(raw + row * C::kRowB + 4 * c),
                                       raw[C::kRawCodes + row * 16 + h * (HD / kKvGroup4) + c / 2]);
+                } else if constexpr (KF == (int) KvType::K8V4) {
+                    if (row >= kKeys) {
+                        const int voff = kKeys * C::kRowB + (row - kKeys) * C::kVRowB;
+                        out = kv4_decode8(*reinterpret_cast<const uint32_t*>(raw + voff + 4 * c),
+                                          raw[C::kRawCodes + row * 16 + h * (HD / kKvGroup4) + c / 2]);
+                    } else {
+                        const uint2 w2 = *reinterpret_cast<const uint2*>(raw + row * HD + 8 * c);
+                        const __half* scales = reinterpret_cast<const __half*>(raw + C::kRawCodes + row * 16);
+                        const __half sc = scales[h * (HD / kKvGroup) + (8 * c) / kKvGroup];
+                        const __half2 sc2 = __half2(sc, sc), bias = __half2(__ushort_as_half(0x6480), __ushort_as_half(0x6480));
+                        const unsigned u0 = w2.x ^ 0x80808080u, u1 = w2.y ^ 0x80808080u;
+                        unsigned q[4];
+                        q[0] = __byte_perm(u0, 0x64646464u, 0x5140);
+                        q[1] = __byte_perm(u0, 0x64646464u, 0x7362);
+                        q[2] = __byte_perm(u1, 0x64646464u, 0x5140);
+                        q[3] = __byte_perm(u1, 0x64646464u, 0x7362);
+#pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            const __half2 v = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&q[k]), bias), sc2);
+                            q[k] = *reinterpret_cast<const unsigned*>(&v);
+                        }
+                        out = make_uint4(q[0], q[1], q[2], q[3]);
+                    }
                 } else if constexpr (KF == (int) KvType::F8) {
                     const uint2 w2 = *reinterpret_cast<const uint2*>(raw + row * HD + 8 * c);
                     const __half2 a0 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.x & 0xffffu), __NV_E4M3));
@@ -551,9 +576,10 @@ void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
     using C = Cfg<KF, kKeys, kStages, kRawStages>;
     static_assert(C::smem() <= 99 * 1024, "one block an SM");
     SegKv& kv = a.kv;
-    const int64_t cb = kv_cell_bytes((KvType) KF, a.sh.n_kv, HD);   // cs 0: the cells side by side
-    if (kv.cs == 0) kv.cs = cb;
-    if (kv.vcs == 0) kv.vcs = cb;
+    const int64_t kcb = kv_k_cell_bytes((KvType) KF, a.sh.n_kv, HD);
+    const int64_t vcb = kv_v_cell_bytes((KvType) KF, a.sh.n_kv, HD);
+    if (kv.cs == 0) kv.cs = kcb;
+    if (kv.vcs == 0) kv.vcs = vcb;
     if (a.sh.window > 0 && kv.cap % kKeys != 0)
         throw std::runtime_error("museglimmer attn_prompt: a ring of part tiles (ring_cells)");
     // the cells a key may sit in: to the chunk's end (cells after it are not written yet)
@@ -565,19 +591,20 @@ void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
         a.kmap = encode(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 3, kv.k, dim, ks, box, CU_TENSOR_MAP_SWIZZLE_128B);
         a.vmap = encode(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 3, kv.v, dim, vs, box, CU_TENSOR_MAP_SWIZZLE_128B);
     } else {
-        const cuuint64_t rb = C::kRowB;   // a head's bytes of a row
-        const cuuint64_t dim[3] = {rb, nkv, cells};
-        const cuuint32_t box[3] = {(cuuint32_t) rb, 1, kKeys};
-        const cuuint64_t ks[2] = {rb, (cuuint64_t) kv.cs}, vs[2] = {rb, (cuuint64_t) kv.vcs};
+        const cuuint64_t rb = C::kRowB, vrb = C::kVRowB;   // a head's bytes of a row
+        const cuuint64_t dim[3] = {rb, nkv, cells}, vdim[3] = {vrb, nkv, cells};
+        const cuuint32_t box[3] = {(cuuint32_t) rb, 1, kKeys}, vbox[3] = {(cuuint32_t) vrb, 1, kKeys};
+        const cuuint64_t ks[2] = {rb, (cuuint64_t) kv.cs}, vs[2] = {vrb, (cuuint64_t) kv.vcs};
         a.kmap = encode(CU_TENSOR_MAP_DATA_TYPE_UINT8, 3, kv.k, dim, ks, box, CU_TENSOR_MAP_SWIZZLE_NONE);
-        a.vmap = encode(CU_TENSOR_MAP_DATA_TYPE_UINT8, 3, kv.v, dim, vs, box, CU_TENSOR_MAP_SWIZZLE_NONE);
-        if constexpr (KF == (int) KvType::I8 || KF == (int) KvType::N4) {
+        a.vmap = encode(CU_TENSOR_MAP_DATA_TYPE_UINT8, 3, kv.v, vdim, vs, vbox, CU_TENSOR_MAP_SWIZZLE_NONE);
+        if constexpr (KF == (int) KvType::I8 || KF == (int) KvType::N4 || KF == (int) KvType::K8V4) {
             const cuuint64_t sdim[2] = {16, cells}, kss[1] = {(cuuint64_t) kv.cs}, vss[1] = {(cuuint64_t) kv.vcs};
             const cuuint32_t sbox[2] = {16, kKeys};
-            const int64_t at = (int64_t) a.sh.n_kv * C::kRowB;   // a cell's scales after its codes
+            const int64_t kat = (int64_t) a.sh.n_kv * C::kRowB;
+            const int64_t vat = (int64_t) a.sh.n_kv * C::kVRowB;
             const auto u8 = CU_TENSOR_MAP_DATA_TYPE_UINT8;
-            a.ksmap = encode(u8, 2, static_cast<const uint8_t*>(kv.k) + at, sdim, kss, sbox, CU_TENSOR_MAP_SWIZZLE_NONE);
-            a.vsmap = encode(u8, 2, static_cast<const uint8_t*>(kv.v) + at, sdim, vss, sbox, CU_TENSOR_MAP_SWIZZLE_NONE);
+            a.ksmap = encode(u8, 2, static_cast<const uint8_t*>(kv.k) + kat, sdim, kss, sbox, CU_TENSOR_MAP_SWIZZLE_NONE);
+            a.vsmap = encode(u8, 2, static_cast<const uint8_t*>(kv.v) + vat, sdim, vss, sbox, CU_TENSOR_MAP_SWIZZLE_NONE);
         }
     }
     const dim3 grid((unsigned) shape(a, rows, G, C::kCons));
@@ -597,9 +624,10 @@ bool try_launch_staged(const AttnPrompt& p, PromptArgs a, int rows, int G, cudaS
     if (!p.stage_k || !p.stage_v) return false;
     auto* k_out = static_cast<__half*>(p.stage_k);
     auto* v_out = static_cast<__half*>(p.stage_v);
-    const int64_t cb = kv_cell_bytes((KvType) KF, n_kv, HD);
-    const int64_t k_cs = a.kv.cs ? a.kv.cs : cb;
-    const int64_t v_cs = a.kv.vcs ? a.kv.vcs : cb;
+    const int64_t kcb = kv_k_cell_bytes((KvType) KF, n_kv, HD);
+    const int64_t vcb = kv_v_cell_bytes((KvType) KF, n_kv, HD);
+    const int64_t k_cs = a.kv.cs ? a.kv.cs : kcb;
+    const int64_t v_cs = a.kv.vcs ? a.kv.vcs : vcb;
     int64_t stage_cells = (int64_t) (p.stage_bytes / cell_bytes);
     const bool slabbed = half_bytes > p.stage_bytes;
     if (!slabbed) stage_cells = cells;
@@ -640,22 +668,25 @@ bool try_launch_raw_staged(const AttnPrompt& p, PromptArgs a, int rows, int G, c
     if (!p.stage_k || !p.stage_v) return false;
     const int64_t cells = std::min<int64_t>(a.kv.cap, a.pos0 + rows);
     if (cells <= 0) return false;
-    const int64_t cb = kv_cell_bytes((KvType) KF, a.sh.n_kv, HD);
-    if ((a.kv.cs && a.kv.cs != cb) || (a.kv.vcs && a.kv.vcs != cb)) return false;
-    const size_t raw_bytes = (size_t) cells * (size_t) cb;
+    const int64_t kcb = kv_k_cell_bytes((KvType) KF, a.sh.n_kv, HD);
+    const int64_t vcb = kv_v_cell_bytes((KvType) KF, a.sh.n_kv, HD);
+    if ((a.kv.cs && a.kv.cs != kcb) || (a.kv.vcs && a.kv.vcs != vcb)) return false;
+    const size_t raw_bytes = (size_t) cells * (size_t) kcb;
     if (raw_bytes > p.stage_bytes) return false;
     StageHostKv sk;
     sk.k_src = a.kv.k;
     sk.v_src = a.kv.v;
     sk.k_dst = p.stage_k;
     sk.v_dst = p.stage_v;
-    sk.cell_bytes = cb;
+    sk.cell_bytes = kcb;
+    sk.v_cell_bytes = vcb;
     sk.max_cells = cells;
     sk.mode = StageHostMode::Full;
     stage_host_kv(sk, st);
     a.kv.k = p.stage_k;
     a.kv.v = p.stage_v;
-    a.kv.cs = a.kv.vcs = cb;
+    a.kv.cs = kcb;
+    a.kv.vcs = vcb;
     launch<KF, kKeys, kStages, kRawStages>(a, rows, G, st);
     return true;
 }
@@ -673,7 +704,7 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     PromptArgs a{};
     a.q = p.q, a.pos0 = p.pos0, a.gate = p.gate, a.ld_gate = p.ld_gate, a.sh = p.sh, a.kv = p.kv, a.out = p.out;
     const cudaStream_t st = (cudaStream_t) stream;
-    constexpr int F16 = (int) KvType::F16, I8 = (int) KvType::I8, F8 = (int) KvType::F8, N4 = (int) KvType::N4;
+    constexpr int F16 = (int) KvType::F16, I8 = (int) KvType::I8, F8 = (int) KvType::F8, N4 = (int) KvType::N4, K8V4 = (int) KvType::K8V4;
     const bool expand_fp16 = rows >= 128 && p.pos0 + rows >= 4096;
     if (p.kv_type == KvType::F16) {
         if (!try_launch_staged<F16, 48, 3>(p, a, rows, G, st)) launch<F16, 48, 3>(a, rows, G, st);
@@ -688,6 +719,12 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
             if (!try_launch_staged<N4, 32, 5>(p, a, rows, G, st)) launch<N4, 32, 4, 3>(a, rows, G, st);
         } else if (!p.host_vmm || !try_launch_raw_staged<N4, 32, 4, 3>(p, a, rows, G, st)) {
             if (!p.host_vmm || !try_launch_staged<N4, 32, 5>(p, a, rows, G, st)) launch<N4, 32, 4, 3>(a, rows, G, st);
+        }
+    } else if (p.kv_type == KvType::K8V4) {
+        if (expand_fp16) {
+            if (!try_launch_staged<K8V4, 32, 5>(p, a, rows, G, st)) launch<K8V4, 32, 4, 3>(a, rows, G, st);
+        } else if (!p.host_vmm || !try_launch_raw_staged<K8V4, 32, 4, 3>(p, a, rows, G, st)) {
+            if (!p.host_vmm || !try_launch_staged<K8V4, 32, 5>(p, a, rows, G, st)) launch<K8V4, 32, 4, 3>(a, rows, G, st);
         }
     } else {
         if (expand_fp16) {

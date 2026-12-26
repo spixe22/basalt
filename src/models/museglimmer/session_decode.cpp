@@ -102,7 +102,8 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
         tc.n = g_.n_layers;
         for (int l = 0; l < g_.n_layers; ++l) {
             tc.c[l] = caches_[(size_t) l];
-            tc.cell_bytes[l] = (int32_t) kv_cell_bytes(m_.layer_kv_type(l), g_.n_kv, g_.hd);
+            tc.cell_bytes[l] = (int32_t) kv_k_cell_bytes(m_.layer_kv_type(l), g_.n_kv, g_.hd);
+            tc.v_cell_bytes[l] = (int32_t) kv_v_cell_bytes(m_.layer_kv_type(l), g_.n_kv, g_.hd);
         }
         tc.w0 = r.pos;
         tree_compact(tc, stream_);

@@ -215,9 +215,10 @@ public:
     /// The parked cells' format (ConversationKv::format: 3 fp16, 1 E4M3, 4 scaled int8, 5 NVFP4) and a global layer's cell bytes
     int cell_format() const {
         const KvType t = m_.kv_type();
-        return t == KvType::N4 ? 5 : t == KvType::I8 ? 4 : t == KvType::F8 ? 1 : 3;
+        return t == KvType::N4 ? 5 : t == KvType::K8V4 ? 6 : t == KvType::I8 ? 4 : t == KvType::F8 ? 1 : 3;
     }
-    size_t cell_bytes() const { return (size_t) kv_cell_bytes(layer_kv(m_.kv_type(), false), g_.n_kv, g_.hd); }
+    size_t cell_bytes() const { return (size_t) kv_k_cell_bytes(layer_kv(m_.kv_type(), false), g_.n_kv, g_.hd); }
+    size_t v_cell_bytes() const { return (size_t) kv_v_cell_bytes(layer_kv(m_.kv_type(), false), g_.n_kv, g_.hd); }
     size_t cells_bytes(int64_t positions) const override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
@@ -320,6 +321,12 @@ private:
     bk::SamplerParams sampling_;
     int head_rows_ = 0;
     std::unique_ptr<DraftState> ds_;         // with a drafter: the rings and the last block's drafts
+    // Quest sparse selection state for global layers (allocated only when BASALT_MUSE_SPARSE=1)
+    std::vector<void*> quest_kmin_, quest_kmax_;
+    float* quest_scores_ = nullptr;
+    int32_t* quest_sel_ = nullptr;
+    int32_t* quest_count_ = nullptr;
+    int64_t quest_max_blocks_ = 0;
 };
 
 }  // namespace basalt::models::museglimmer

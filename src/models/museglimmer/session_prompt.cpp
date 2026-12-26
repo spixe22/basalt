@@ -37,7 +37,12 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             const int next = pipeline && !stop && left > kRows ? std::min(kChunk, left) : 0;
             try {
                 if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, staged, next);
-                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, adapter_);
+                else {
+                    if (quest_config().enabled && !quest_kmin_.empty())
+                        sh_->prompt.set_quest(&quest_kmin_, &quest_kmax_, quest_max_blocks_);
+                    sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, adapter_);
+                    sh_->prompt.set_quest(nullptr, nullptr, 0);
+                }
                 staged = next > 0;
                 if (ds_) sh_->prompt.draft_commit(*ds_, n, at, ps, staged);
             } catch (const std::exception& e) {

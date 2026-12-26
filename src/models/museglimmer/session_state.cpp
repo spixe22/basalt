@@ -81,7 +81,7 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
 size_t Session::cells_bytes(int64_t positions) const {
     size_t n = 0;
     for (int l = 0; l < g_.n_layers; ++l)
-        if (!g_.swa[(size_t) l]) n += 2 * (size_t) positions * cell_bytes();
+        if (!g_.swa[(size_t) l]) n += (size_t) positions * (cell_bytes() + v_cell_bytes());
     return n;
 }
 
@@ -95,24 +95,27 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
     for (int l = 0; l < g_.n_layers; ++l) {
         if (g_.swa[(size_t) l]) continue;
         const LayerShape s = g_.shape(l);
-        const size_t run = (size_t) positions * cell_bytes();
+        const size_t k_run = (size_t) positions * cell_bytes();
+        const size_t v_run = (size_t) positions * v_cell_bytes();
         core::ConversationKv k;
         k.format = cell_format();
         k.page_size = 1;
         k.cells = positions;
         k.heads = s.n_kv;
         k.head_dim = s.hd;
-        const int64_t cs = caches_[(size_t) l].cs;
-        const size_t row = cell_bytes();
-        const auto down = [&](const void* dev, core::ConversationBuffer& to) {
+        const int64_t k_cs = caches_[(size_t) l].cs;
+        const int64_t v_cs = caches_[(size_t) l].vcs;
+        const size_t k_row = cell_bytes();
+        const size_t v_row = v_cell_bytes();
+        const auto down = [&](const void* dev, core::ConversationBuffer& to, size_t row, int64_t cs) {
             return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
                 return core::cells_copy(p, (uint8_t*) dev, at, n, row, cs, true);
             });
         };
-        k.k.resize_for_overwrite(run);
-        k.v.resize_for_overwrite(run);
+        k.k.resize_for_overwrite(k_run);
+        k.v.resize_for_overwrite(v_run);
         const core::OnDevice on(m_.device_of(m_.card_of(l)));   // [split] the cells' card: its pool maps them for it alone
-        if (!down(caches_[(size_t) l].k, k.k) || !down(caches_[(size_t) l].v, k.v))
+        if (!down(caches_[(size_t) l].k, k.k, k_row, k_cs) || !down(caches_[(size_t) l].v, k.v, v_row, v_cs))
             return {model::Status::Error, "museglimmer: reading a cache back failed"};
         kv.push_back(std::move(k));
     }
@@ -129,19 +132,22 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     for (int l = 0; l < g_.n_layers; ++l) {
         if (g_.swa[(size_t) l]) continue;
         const LayerShape s = g_.shape(l);
-        const size_t run = (size_t) positions * cell_bytes();
+        const size_t k_run = (size_t) positions * cell_bytes();
+        const size_t v_run = (size_t) positions * v_cell_bytes();
         if (i >= kv.size() || kv[i].format != cell_format() || kv[i].cells != positions || kv[i].heads != s.n_kv ||
-            kv[i].head_dim != s.hd || kv[i].k.size() < run || kv[i].v.size() < run)
+            kv[i].head_dim != s.hd || kv[i].k.size() < k_run || kv[i].v.size() < v_run)
             return {model::Status::Error, "museglimmer: a parked conversation has other caches"};
-        const int64_t cs = caches_[(size_t) l].cs;
-        const size_t row = cell_bytes();
-        const auto up = [&](void* dev, const core::ConversationBuffer& from) {
+        const int64_t k_cs = caches_[(size_t) l].cs;
+        const int64_t v_cs = caches_[(size_t) l].vcs;
+        const size_t k_row = cell_bytes();
+        const size_t v_row = v_cell_bytes();
+        const auto up = [&](void* dev, const core::ConversationBuffer& from, size_t run, size_t row, int64_t cs) {
             return from.visit(0, run, [&](const uint8_t* p, size_t n, size_t at) {
                 return core::cells_copy(const_cast<uint8_t*>(p), (uint8_t*) dev, at, n, row, cs, false);
             });
         };
         const core::OnDevice on(m_.device_of(m_.card_of(l)));
-        if (!up(caches_[(size_t) l].k, kv[i].k) || !up(caches_[(size_t) l].v, kv[i].v))
+        if (!up(caches_[(size_t) l].k, kv[i].k, k_run, k_row, k_cs) || !up(caches_[(size_t) l].v, kv[i].v, v_run, v_row, v_cs))
             return {model::Status::Error, "museglimmer: writing a cache back failed"};
         ++i;
     }

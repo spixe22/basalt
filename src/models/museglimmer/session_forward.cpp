@@ -172,7 +172,8 @@ void Session::body(int rows, int head, float* logits, bool tree, int64_t dma_pre
 void stage_global_kv(Shared& x, const MuseGlimmerModel& m, const LayerShape& s, KvType kv_type, KvSegs& kv, const int32_t* pos,
                      int rows, const int32_t* tree, const model::BatchView* view, int64_t dma_prefix,
                      int buf, StageHostMode mode, bool update_kv, cudaStream_t st) {
-    const int64_t cb = (int64_t) kv_cell_bytes(kv_type, s.n_kv, s.hd);
+    const int64_t cb = (int64_t) kv_k_cell_bytes(kv_type, s.n_kv, s.hd);
+    const int64_t vcb = (int64_t) kv_v_cell_bytes(kv_type, s.n_kv, s.hd);
     void* base_k = x.kv_alias_prompt
         ? (x.prompt.stage_k() ? static_cast<uint8_t*>(x.prompt.stage_k()) + (buf ? x.kv_alias_stride : 0) : nullptr)
         : x.kv_k[buf];
@@ -187,9 +188,8 @@ void stage_global_kv(Shared& x, const MuseGlimmerModel& m, const LayerShape& s, 
         const int64_t p_cells = std::min(seg_prefix, seg_cap);
         if (mode == StageHostMode::Prefix) {
             if (p_cells > 0) {
-                const size_t bytes = (size_t) p_cells * (size_t) cb;
-                cudaMemcpyAsync(k_dst, k_src, bytes, cudaMemcpyDefault, st);
-                cudaMemcpyAsync(v_dst, v_src, bytes, cudaMemcpyDefault, st);
+                cudaMemcpyAsync(k_dst, k_src, (size_t) p_cells * (size_t) cb, cudaMemcpyDefault, st);
+                cudaMemcpyAsync(v_dst, v_src, (size_t) p_cells * (size_t) vcb, cudaMemcpyDefault, st);
             }
             return;
         }
@@ -199,6 +199,7 @@ void stage_global_kv(Shared& x, const MuseGlimmerModel& m, const LayerShape& s, 
         sk.k_dst = k_dst;
         sk.v_dst = v_dst;
         sk.cell_bytes = cb;
+        sk.v_cell_bytes = vcb;
         sk.pos = p_ptr;
         sk.rows = seg_rows;
         sk.tree = tree;
@@ -224,7 +225,7 @@ void stage_global_kv(Shared& x, const MuseGlimmerModel& m, const LayerShape& s, 
         if (used + seg_cells > cap_cells) continue;
         const int64_t seg_prefix = view ? host_dma_prefix(view->reqs[k].pos) : 0;
         uint8_t* k_dst = static_cast<uint8_t*>(base_k) + (size_t) used * (size_t) cb;
-        uint8_t* v_dst = static_cast<uint8_t*>(base_v) + (size_t) used * (size_t) cb;
+        uint8_t* v_dst = static_cast<uint8_t*>(base_v) + (size_t) used * (size_t) vcb;
         copy_one(kv.c[k].k, kv.c[k].v, k_dst, v_dst, pos + kv.at.row0[k], seg_rows, seg_cells, seg_prefix);
         if (update_kv) {
             kv.c[k].k = k_dst;
@@ -243,7 +244,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
     const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
     const int32_t* pos = x.io + x.R;
     const int32_t* tree_pos = tree ? x.tree : nullptr;
-    const bool async_stage = m_.kv_host_vmm() && x.kv_copy != nullptr && x.kv_stage_slots >= 2;
+    const bool async_stage = m_.kv_host_vmm() && x.kv_copy != nullptr && x.kv_stage_slots >= 2 && !quest_config().enabled;
     const auto next_global = [&](int from) {
         for (int k = from; k < l1; ++k)
             if (!g_.swa[(size_t) k]) return k;
@@ -279,9 +280,32 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         p.tree = tree_pos;
         p.warm_keys = (m_.kv_host_vmm() && s.window == 0) ? 0 : kWarmKeys;
         attn_prep(p, rows, st);
+        const bool use_quest = (s.window == 0 && quest_config().enabled && !quest_kmin_.empty() &&
+                                quest_kmin_[(size_t) l] && quest_kmax_[(size_t) l] &&
+                                quest_scores_ && quest_sel_ && quest_count_ && p.kv.at.n == 0);
+        if (use_quest) {
+            quest_update_decode(p.kv.c[0], p.kv_type, s, pos, tree_pos, rows,
+                                quest_kmin_[(size_t) l], quest_kmax_[(size_t) l], quest_max_blocks_, st);
+            quest_select_blocks(x.qp, rows, pos, s, quest_kmin_[(size_t) l], quest_kmax_[(size_t) l],
+                                quest_max_blocks_, quest_config(), quest_scores_, quest_sel_, quest_count_, st);
+        }
         int used_buf = -1;
+        bool sparse_compact = false;
         if (m_.kv_host_vmm() && s.window == 0) {
-            if (async_stage) {
+            if (use_quest) {
+                const int64_t k_cb = (int64_t) kv_k_cell_bytes(p.kv_type, s.n_kv, s.hd);
+                const int64_t v_cb = (int64_t) kv_v_cell_bytes(p.kv_type, s.n_kv, s.hd);
+                void* base_k = x.kv_alias_prompt ? x.prompt.stage_k() : x.kv_k[0];
+                void* base_v = x.kv_alias_prompt ? x.prompt.stage_v() : x.kv_v[0];
+                const int64_t cap_cells = (int64_t) (x.kv_cap_bytes / (uint64_t) k_cb);
+                if (base_k && base_v && cap_cells > 0) {
+                    stage_host_kv_sparse(p.kv.c[0].k, p.kv.c[0].v, base_k, base_v, k_cb, v_cb,
+                                         std::min(cap_cells, m_.context()), pos, rows, quest_sel_, quest_count_, st);
+                    p.kv.c[0].k = base_k;
+                    p.kv.c[0].v = base_v;
+                    sparse_compact = true;
+                }
+            } else if (async_stage) {
                 used_buf = g_idx & 1;
                 cudaStreamWaitEvent(st, x.kv_copy_done[used_buf], 0);
                 stage_global_kv(x, m_, s, p.kv_type, p.kv, pos, rows, tree_pos, view_, dma_prefix, used_buf,
@@ -310,6 +334,11 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         a.scratch = x.attn_scr;
         a.act = x.act;
         a.tree = p.tree;
+        if (use_quest) {
+            a.sparse_blocks = quest_sel_;
+            a.sparse_count = quest_count_;
+            a.sparse_compact = sparse_compact;
+        }
         if (w.stq_o.blob) {
             a.stq_suh = w.stq_o.suh();
             a.stq_hi = x.stq.act_hi;

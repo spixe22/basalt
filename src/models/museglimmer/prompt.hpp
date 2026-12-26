@@ -86,8 +86,16 @@ public:
     size_t stage_bytes() const { return stage_bytes_; }
     /// Synchronize and release the lazy host-VMM raw prefix prefetch buffers.
     void free_kv_prefetch();
+    void set_quest(const std::vector<void*>* kmin, const std::vector<void*>* kmax, int64_t max_blocks) {
+        quest_kmin_ = kmin;
+        quest_kmax_ = kmax;
+        quest_max_blocks_ = max_blocks;
+    }
 
 private:
+    const std::vector<void*>* quest_kmin_ = nullptr;
+    const std::vector<void*>* quest_kmax_ = nullptr;
+    int64_t quest_max_blocks_ = 0;
     /// Layer l's MLP of the rows in x_ into mlp_ with an adapter's steps on it, a slice of rows at a time.
     void adapted_mlp(int l, int rows, int adapter, cudaStream_t st);
     /// Project the packed rows in dact_ and add them to the tap sum, in layer order.

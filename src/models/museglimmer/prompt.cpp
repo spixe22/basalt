@@ -391,16 +391,18 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     const auto start_prefetch = [&](int gl) {
         if (!use_kv_prefetch || gl >= l1) return;
         const LayerShape& gs = m.layer(gl).sh;
-        const int64_t cb = (int64_t) kv_cell_bytes(m.layer_kv_type(gl), gs.n_kv, gs.hd);
+        const int64_t cb = (int64_t) kv_k_cell_bytes(m.layer_kv_type(gl), gs.n_kv, gs.hd);
+        const int64_t vcb = (int64_t) kv_v_cell_bytes(m.layer_kv_type(gl), gs.n_kv, gs.hd);
         const SegKv& gk = caches[(size_t) gl];
-        if (cb <= 0 || gk.cap < pos0 + rows || (gk.cs && gk.cs != cb) || (gk.vcs && gk.vcs != cb)) return;
+        if (cb <= 0 || gk.cap < pos0 + rows || (gk.cs && gk.cs != cb) || (gk.vcs && gk.vcs != vcb)) return;
         const size_t need_bytes = (size_t) (pos0 + rows) * (size_t) cb;
         if (!ensure_kv_buf(need_bytes)) return;
-        const size_t pfx_bytes = (size_t) pos0 * (size_t) cb;
+        const size_t pfx_k = (size_t) pos0 * (size_t) cb;
+        const size_t pfx_v = (size_t) pos0 * (size_t) vcb;
         if (cudaEventRecord(kv_ready_, st) == cudaSuccess &&
             cudaStreamWaitEvent(kv_copy_, kv_ready_, 0) == cudaSuccess &&
-            cudaMemcpyAsync(kv_k_, gk.k, pfx_bytes, cudaMemcpyDefault, kv_copy_) == cudaSuccess &&
-            cudaMemcpyAsync(kv_v_, gk.v, pfx_bytes, cudaMemcpyDefault, kv_copy_) == cudaSuccess &&
+            cudaMemcpyAsync(kv_k_, gk.k, pfx_k, cudaMemcpyDefault, kv_copy_) == cudaSuccess &&
+            cudaMemcpyAsync(kv_v_, gk.v, pfx_v, cudaMemcpyDefault, kv_copy_) == cudaSuccess &&
             cudaEventRecord(kv_done_, kv_copy_) == cudaSuccess) {
             prefetched_l = gl;
         } else {
@@ -434,24 +436,33 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         p.q_out = qp_;
         p.kv.c[0] = caches[(size_t) l];
         attn_prep(p, rows, st);
+        if (s.window == 0 && quest_kmin_ && quest_kmax_ && quest_max_blocks_ > 0 &&
+            (size_t) l < quest_kmin_->size() && (*quest_kmin_)[(size_t) l] && (*quest_kmax_)[(size_t) l]) {
+            quest_update_prefill(p.kv.c[0], p.kv_type, s, pos0, rows,
+                                 (*quest_kmin_)[(size_t) l], (*quest_kmax_)[(size_t) l], quest_max_blocks_, st);
+        }
         AttnPrompt a;
         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
         a.out = att_;
         const bool stage_host = m.kv_host_vmm() && s.window == 0;
         const bool used_prefetch = stage_host && prefetched_l == l;
         if (used_prefetch) {
-            const int64_t cb = (int64_t) kv_cell_bytes(a.kv_type, s.n_kv, s.hd);
-            const size_t pfx_bytes = (size_t) pos0 * (size_t) cb;
-            const size_t tail_bytes = (size_t) rows * (size_t) cb;
+            const int64_t cb = (int64_t) kv_k_cell_bytes(a.kv_type, s.n_kv, s.hd);
+            const int64_t vcb = (int64_t) kv_v_cell_bytes(a.kv_type, s.n_kv, s.hd);
+            const size_t pfx_k = (size_t) pos0 * (size_t) cb;
+            const size_t pfx_v = (size_t) pos0 * (size_t) vcb;
+            const size_t tail_k = (size_t) rows * (size_t) cb;
+            const size_t tail_v = (size_t) rows * (size_t) vcb;
             cudaStreamWaitEvent(st, kv_done_, 0);
-            cudaMemcpyAsync(kv_k_ + pfx_bytes, static_cast<const uint8_t*>(a.kv.k) + pfx_bytes, tail_bytes,
+            cudaMemcpyAsync(kv_k_ + pfx_k, static_cast<const uint8_t*>(a.kv.k) + pfx_k, tail_k,
                             cudaMemcpyDefault, st);
-            cudaMemcpyAsync(kv_v_ + pfx_bytes, static_cast<const uint8_t*>(a.kv.v) + pfx_bytes, tail_bytes,
+            cudaMemcpyAsync(kv_v_ + pfx_v, static_cast<const uint8_t*>(a.kv.v) + pfx_v, tail_v,
                             cudaMemcpyDefault, st);
             a.kv.k = kv_k_;
             a.kv.v = kv_v_;
             a.kv.cap = pos0 + rows;
-            a.kv.cs = a.kv.vcs = cb;
+            a.kv.cs = cb;
+            a.kv.vcs = vcb;
             prefetched_l = -1;
         }
         const SplitStage stage = split_stage(m.pack(), m.cut(), l0, a.kv_type);

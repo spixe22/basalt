@@ -75,15 +75,20 @@ __device__ __forceinline__ void warm_keys(const Prep& p, int rows) {
     if (lo < 0) lo = 0;
     if (lo >= pos) return;
     const SegKv& c = seg_kv(p.kv, r);
-    const int64_t len = kv_cell_bytes(p.kv_type, p.sh.n_kv, kHeadDim);
-    const int64_t codes = p.kv_type == KvType::N4 ? len : (int64_t) p.sh.n_kv * kHeadDim * (p.kv_type == KvType::F16 ? 2 : 1);
-    const int64_t ks = c.cs ? c.cs : codes, vs = c.vcs ? c.vcs : codes;
-    const int L = (int) ((len + 127) / 128) + 1;   // a cell's lines, one more for a cell across a line
+    const int64_t k_len = kv_k_cell_bytes(p.kv_type, p.sh.n_kv, kHeadDim);
+    const int64_t v_len = kv_v_cell_bytes(p.kv_type, p.sh.n_kv, kHeadDim);
+    const KvType kt = k_kv(p.kv_type), vt = v_kv(p.kv_type);
+    const int64_t k_codes = kt == KvType::N4 ? k_len : (int64_t) p.sh.n_kv * kHeadDim * (kt == KvType::F16 ? 2 : 1);
+    const int64_t v_codes = vt == KvType::N4 ? v_len : (int64_t) p.sh.n_kv * kHeadDim * (vt == KvType::F16 ? 2 : 1);
+    const int64_t ks = c.cs ? c.cs : k_codes, vs = c.vcs ? c.vcs : v_codes;
+    const int64_t max_len = k_len > v_len ? k_len : v_len;
+    const int L = (int) ((max_len + 127) / 128) + 1;   // a cell's lines, one more for a cell across a line
     const int64_t n = (pos - lo) * 2 * L;
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
         const int64_t key = lo + i / (2 * L);
         const int kind = (int) (i / L) & 1, j = (int) (i % L);
         const int64_t cell = key % c.cap;
+        const int64_t len = kind ? v_len : k_len;
         const int64_t off = (int64_t) j * 128 < len ? (int64_t) j * 128 : len - 1;
         const uint8_t* a = static_cast<const uint8_t*>(kind ? c.v : c.k) + cell * (kind ? vs : ks) + off;
         asm volatile("prefetch.global.L2 [%0];" ::"l"(a));
@@ -130,14 +135,15 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
         return;
     }
     const int64_t cs = kind == 2 ? c.vcs : c.cs;
+    const KvType plane_kv = kind == 2 ? v_kv(p.kv_type) : k_kv(p.kv_type);
     uint8_t* base = static_cast<uint8_t*>(kind == 2 ? c.v : c.k);
-    if (p.kv_type == KvType::F16) {
+    if (plane_kv == KvType::F16) {
         __half2* o = reinterpret_cast<__half2*>(reinterpret_cast<__half*>(base) + kv_elem(cs, cell, sh.n_kv, head, kHeadDim, 2) + lane * D);
         o[0] = __floats2half2_rn(x[0], x[1]);
         o[1] = __floats2half2_rn(x[2], x[3]);
         return;
     }
-    if (p.kv_type == KvType::N4) {   // the group of 16 (4 lanes): its E4M3 scale and the codes against it, two bytes a lane
+    if (plane_kv == KvType::N4) {   // the group of 16 (4 lanes): its E4M3 scale and the codes against it, two bytes a lane
         constexpr int rb = kHeadDim / 2;   // a head's code bytes
         float amax = 0.f;
 #pragma unroll
@@ -155,7 +161,7 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
         return;
     }
     uint8_t* codes = base + kv_elem(cs, cell, sh.n_kv, head, kHeadDim, 1) + lane * D;
-    if (p.kv_type == KvType::F8) {   // unit scale, saturating
+    if (plane_kv == KvType::F8) {   // unit scale, saturating
         uint32_t w = 0;
 #pragma unroll
         for (int i = 0; i < D; ++i) w |= (uint32_t) __nv_cvt_float_to_fp8(x[i], __NV_SATFINITE, __NV_E4M3) << (8 * i);
@@ -198,7 +204,12 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
     constexpr int hd = kHeadDim;
     const int r = blockIdx.x / sh.n_head, head = blockIdx.x % sh.n_head, d = threadIdx.x, lane = d & 31;
     if (r >= rows) return;
-    const Split sp = split_of(a.pos[r], sh.window);
+    const int32_t* sparse_blocks = (a.sh.window == 0 && a.sparse_blocks && a.sparse_count) ? a.sparse_blocks : nullptr;
+    const int n_sel = sparse_blocks ? *a.sparse_count : 0;
+    const int sp_tiles = n_sel * kSparseTilesPerBlock;
+    const int sp_clen = n_sel > 0 ? max(1, (sp_tiles + kMaxChunks - 1) / kMaxChunks) : 0;
+    const int sp_chunks = n_sel > 0 ? (sp_tiles + sp_clen - 1) / sp_clen : 0;
+    const Split sp = n_sel > 0 ? Split{0, sp_tiles, sp_clen, sp_chunks} : split_of(a.pos[r], sh.window);
     const size_t at = ((size_t) r * sh.n_head + head) * kMaxChunks;
     const float* part = a.scratch + at * hd;
     const float* ml = a.scratch + part_ml(rows, sh.n_head) + 2 * at;
@@ -247,7 +258,7 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
 __global__ void __launch_bounds__(256) tree_compact_kernel(TreeCompact t) {
     const SegKv& c = t.c[blockIdx.x];
     uint8_t* base = static_cast<uint8_t*>(blockIdx.y ? c.v : c.k);
-    const int cb = t.cell_bytes[blockIdx.x];
+    const int cb = (blockIdx.y && t.v_cell_bytes[blockIdx.x] > 0) ? t.v_cell_bytes[blockIdx.x] : t.cell_bytes[blockIdx.x];
     const int64_t stride = (blockIdx.y ? c.vcs : c.cs) ? (blockIdx.y ? c.vcs : c.cs) : cb;
     const int n4 = cb / 4;
     for (int k = 1; k < t.len; ++k) {
@@ -293,7 +304,8 @@ __device__ __forceinline__ void stage_host_kv_body(const StageHostKv& s) {
     if (c1 <= c0) return;
     const uint4* src = static_cast<const uint4*>(blockIdx.y ? s.v_src : s.k_src);
     uint4* dst = static_cast<uint4*>(blockIdx.y ? s.v_dst : s.k_dst);
-    const size_t epc = (size_t) (s.cell_bytes / 16);
+    const int64_t cb = (blockIdx.y && s.v_cell_bytes > 0) ? s.v_cell_bytes : s.cell_bytes;
+    const size_t epc = (size_t) (cb / 16);
     const size_t n4 = (size_t) c1 * epc;
     const size_t stride = (size_t) gridDim.x * blockDim.x;
     size_t i = (size_t) c0 * epc + (size_t) blockIdx.x * blockDim.x + threadIdx.x;
