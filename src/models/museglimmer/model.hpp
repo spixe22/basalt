@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -75,6 +76,33 @@ struct LayerWeights {
 
 inline StqDenseMat dense_of(const StqMat& m) { return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n}; }
 
+/// One device slab holds a layer's five NVFP4 projection matrices at 4 KiB offsets, avoiding per-matrix 2 MiB rounding.
+struct LayerSlab {
+    uint64_t off_qgkv = 0, off_o = 0, off_gate = 0, off_up = 0, off_down = 0, slab_bytes = 0;
+};
+
+LayerSlab make_layer_slab(const Geometry& g);
+bool layer_nvfp4_packable(const Pack& pack, int l);
+std::vector<uint64_t> packed_layer_weight_bytes(const Pack& pack);
+uint64_t packed_card_weight_bytes(const Pack& pack, const model::LoadRequest& req, int64_t want);
+
+struct SingleCardPlacement {
+    uint64_t gpu_weights = 0;
+    uint64_t host_embedding = 0;
+    uint64_t workspace = 0;
+    uint64_t reserve = 0;
+    uint64_t conv = 0;
+    bool map_embd_host = false;
+};
+
+SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t packed_weights, uint64_t workspace,
+                                                 uint64_t reserve, uint64_t conv, uint64_t free_vram,
+                                                 bool vram_known, std::optional<uint64_t> host_pinnable);
+
+SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv,
+                                               uint64_t free_vram, bool vram_known, std::optional<uint64_t> host_pinnable,
+                                               uint64_t adapter_bytes = 0);
+
 /// The dry run of a start (memory_plan.hpp), from the pack's tensor table.
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
 
@@ -118,6 +146,7 @@ public:
     /// Each layer's projection bytes on the card (the server's weight map).
     const std::vector<uint64_t>& layer_bytes() const { return layer_bytes_; }
     uint64_t weight_bytes() const { return weight_bytes_; }   ///< the card's weight bytes (the load log's figure)
+    uint64_t host_embedding_bytes() const { return host_embedding_bytes_; }
     int verify_rows() const { return museglimmer::verify_rows(pack_, flags_, cut_.split()); }
     int window_rows() const { return std::max(verify_rows(), museglimmer::window_rows(sessions())); }
     /// [split] Where the layers run (split.hpp): one card unless gpu-mode split.
@@ -147,6 +176,9 @@ private:
     bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
     bool proj_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& nv, StqMat& stq, std::string& err);
     bool mx8_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
+    bool mat_host_mapped(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
+    bool mat_into_dev(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, void* dev_dst, Mat& m,
+                      std::string& err);
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
     // drafter_load.cpp
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
@@ -170,6 +202,8 @@ private:
     model::LoadRequest flags_;
     std::vector<LayerWeights> layers_;
     std::vector<std::pair<int, void*>> dev_; ///< every device allocation and its device, freed with the model
+    void* embd_host_ = nullptr;              ///< mapped pinned host RAM for token_embd on tight single-card loads
+    uint64_t host_embedding_bytes_ = 0;
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
     std::unique_ptr<DraftWeights> draft_;
@@ -226,9 +260,9 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
 inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
-/// Minimum per-plane PromptPath staging bytes to alias 2-slot host-VMM ping-pong (bumps `int8` from 512 to 544 B/token).
+/// Minimum per-plane PromptPath staging bytes to alias 2-slot host-VMM ping-pong (`int8` and `k8v4`).
 inline size_t host_vmm_alias_bytes(const Geometry& g, int64_t context, KvType kv) {
-    if (kv != KvType::I8 || context <= 0) return 0;
+    if ((kv != KvType::I8 && kv != KvType::K8V4) || context <= 0) return 0;
     const size_t cell_b = (size_t) kv_cell_bytes(kv, g.n_kv, g.hd);
     const size_t stride = (((size_t) context * cell_b) + 255) & ~(size_t) 255;
     return stride + (size_t) context * cell_b;
