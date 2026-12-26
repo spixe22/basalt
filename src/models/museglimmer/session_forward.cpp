@@ -1,6 +1,7 @@
 // src/models/museglimmer/session_forward.cpp - a Muse Glimmer session's forward: a call's staging, the window's graph, the
 // layers' body and the draw.
 #include "models/museglimmer/session_internal.hpp"
+#include "models/museglimmer/kernels/sgf_disk.hpp"
 
 #include "basalt/core/device_take.hpp"
 #include "basalt/kernels/dense_ops.hpp"
@@ -43,6 +44,10 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
     const uint64_t key = ((uint64_t) adapted_ << 63) | ((uint64_t) tree << 62) | ((uint64_t) (dma_prefix >> 14) << 40) |
                          ((uint64_t) head << 8) | (uint64_t) rows;
     if (m_.cut().split()) return split_window(rows, head, logits_, key, err, dma_prefix) && check(err);
+    if (disk_ && disk_->enabled()) {
+        body(rows, head, logits_, tree, dma_prefix);
+        return check(err);
+    }
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
     if (direct_.insert(key).second) {   // a shape's first window runs direct
@@ -277,8 +282,13 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         p.kv_type = m_.layer_kv_type(l);
         p.q_out = x.qp;
         p.kv = kv_segs(l);
+        const bool use_disk_g = (disk_ && disk_->enabled() && s.window == 0);
+        if (use_disk_g) {
+            p.kv.c[0] = {disk_->tmp_k(), disk_->tmp_v(), disk_->tmp_cap(), disk_->k_cell_bytes(), disk_->v_cell_bytes()};
+            p.kv.at.n = 0;
+        }
         p.tree = tree_pos;
-        p.warm_keys = (m_.kv_host_vmm() && s.window == 0) ? 0 : kWarmKeys;
+        p.warm_keys = ((m_.kv_host_vmm() || use_disk_g) && s.window == 0) ? 0 : kWarmKeys;
         attn_prep(p, rows, st);
         const bool use_quest = (s.window == 0 && quest_config().enabled && !quest_kmin_.empty() &&
                                 quest_kmin_[(size_t) l] && quest_kmax_[(size_t) l] &&
@@ -291,8 +301,37 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         }
         int used_buf = -1;
         bool sparse_compact = false;
-        if (m_.kv_host_vmm() && s.window == 0) {
-            if (use_quest) {
+        const int32_t* sparse_slots = nullptr;
+        if (use_disk_g && use_quest && !sgf_.empty() && sgf_[(size_t) l].res_k != nullptr) {
+            const SgfLayer& sl = sgf_[(size_t) l];
+            sgf_resolve_and_fetch(sl, nullptr, nullptr, disk_->k_cell_bytes(), disk_->v_cell_bytes(), m_.context(),
+                                  pos, tree_pos, rows, (int) quest_max_blocks_, quest_config(),
+                                  quest_sel_, quest_count_, st);
+            std::string derr;
+            if (!disk_->decode_sync_fetch_and_commit(l, sl, pos, rows, st, derr))
+                throw std::runtime_error(derr);
+            p.kv.c[0].k = sl.res_k;
+            p.kv.c[0].v = sl.res_v;
+            p.kv.c[0].cs = disk_->k_cell_bytes();
+            p.kv.c[0].vcs = disk_->v_cell_bytes();
+            p.kv.c[0].cap = (int64_t) sl.n_slots * kSparseBlock;
+            sparse_slots = sl.sel_slots;
+        } else if (m_.kv_host_vmm() && s.window == 0) {
+            const bool use_sgf = use_quest && !sgf_.empty() && sgf_[(size_t) l].res_k != nullptr;
+            if (use_sgf) {
+                const int64_t k_cb = (int64_t) kv_k_cell_bytes(p.kv_type, s.n_kv, s.hd);
+                const int64_t v_cb = (int64_t) kv_v_cell_bytes(p.kv_type, s.n_kv, s.hd);
+                const SgfLayer& sl = sgf_[(size_t) l];
+                sgf_resolve_and_fetch(sl, p.kv.c[0].k, p.kv.c[0].v, k_cb, v_cb, m_.context(),
+                                      pos, tree_pos, rows, (int) quest_max_blocks_, quest_config(),
+                                      quest_sel_, quest_count_, st);
+                p.kv.c[0].k = sl.res_k;
+                p.kv.c[0].v = sl.res_v;
+                p.kv.c[0].cs = k_cb;
+                p.kv.c[0].vcs = v_cb;
+                p.kv.c[0].cap = (int64_t) sl.n_slots * kSparseBlock;
+                sparse_slots = sl.sel_slots;
+            } else if (use_quest) {
                 const int64_t k_cb = (int64_t) kv_k_cell_bytes(p.kv_type, s.n_kv, s.hd);
                 const int64_t v_cb = (int64_t) kv_v_cell_bytes(p.kv_type, s.n_kv, s.hd);
                 void* base_k = x.kv_alias_prompt ? x.prompt.stage_k() : x.kv_k[0];
@@ -337,6 +376,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         if (use_quest) {
             a.sparse_blocks = quest_sel_;
             a.sparse_count = quest_count_;
+            a.sparse_slots = sparse_slots;
             a.sparse_compact = sparse_compact;
         }
         if (w.stq_o.blob) {

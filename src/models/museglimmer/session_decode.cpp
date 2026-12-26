@@ -1,6 +1,7 @@
 // src/models/museglimmer/session_decode.cpp - a Muse Glimmer session's decode windows (its own and a batch's) and the sampling
 // calls on a window's rows.
 #include "models/museglimmer/session_internal.hpp"
+#include "models/museglimmer/kernels/sgf_disk.hpp"
 
 namespace basalt::models::museglimmer {
 
@@ -101,12 +102,27 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     if (tc.path[L - 1] != L - 1) {   // the path's cells, tap sums and logits to rows 0 .. L - 1, in order
         tc.n = g_.n_layers;
         for (int l = 0; l < g_.n_layers; ++l) {
-            tc.c[l] = caches_[(size_t) l];
+            if (disk_ && disk_->enabled() && !g_.swa[(size_t) l]) {
+                tc.c[l] = {disk_->tmp_k(), disk_->tmp_v(), disk_->tmp_cap(), disk_->k_cell_bytes(), disk_->v_cell_bytes()};
+            } else {
+                tc.c[l] = caches_[(size_t) l];
+            }
             tc.cell_bytes[l] = (int32_t) kv_k_cell_bytes(m_.layer_kv_type(l), g_.n_kv, g_.hd);
             tc.v_cell_bytes[l] = (int32_t) kv_v_cell_bytes(m_.layer_kv_type(l), g_.n_kv, g_.hd);
         }
         tc.w0 = r.pos;
         tree_compact(tc, stream_);
+        if (disk_ && disk_->enabled()) {
+            std::string derr;
+            for (int l = 0; l < g_.n_layers; ++l)
+                if (!g_.swa[(size_t) l]) disk_->flush_range(l, r.pos, L, stream_, derr);
+        }
+        if (!sgf_.empty()) {
+            const int b0 = (int) (r.pos / kSparseBlock);
+            const int b1 = (int) ((r.pos + L - 1) / kSparseBlock);
+            for (int l = 0; l < (int) sgf_.size(); ++l)
+                if (sgf_[(size_t) l].ctl) sgf_invalidate_range(sgf_[(size_t) l], b0, b1, (int) quest_max_blocks_, stream_);
+        }
         float* dacc = x_->draft.dacc;
         for (int k = 1; k < L; ++k)
             if (tc.path[k] != k) {

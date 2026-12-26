@@ -25,6 +25,15 @@ const QuestConfig& quest_config() {
         if (const char* v = std::getenv("BASALT_MUSE_SPARSE_ANCHORS")) c.anchors = std::max(0, std::atoi(v));
         if (const char* v = std::getenv("BASALT_MUSE_SPARSE_RECENT")) c.recent = std::max(0, std::atoi(v));
         if (const char* v = std::getenv("BASALT_MUSE_SPARSE_MIN_BLOCKS")) c.min_blocks = std::max(0, std::atoi(v));
+        if (const char* v = std::getenv("BASALT_MUSE_SGF")) c.sgf_enabled = std::atoi(v) != 0;
+        if (const char* v = std::getenv("BASALT_MUSE_KV_DISK"); v && v[0]) c.sgf_enabled = true;
+        if (const char* v = std::getenv("BASALT_MUSE_SGF_SLOTS")) c.sgf_slots = std::max(64, std::atoi(v));
+        if (const char* v = std::getenv("BASALT_MUSE_SGF_STATS")) c.sgf_stats = std::atoi(v) != 0;
+        if (c.sgf_enabled) {
+            c.enabled = true;
+            const int min_need = c.anchors + c.topk + c.recent + 64;
+            if (c.sgf_slots < min_need) c.sgf_slots = min_need;
+        }
         return c;
     }();
     return cfg;
@@ -131,7 +140,7 @@ __global__ void __launch_bounds__(256) quest_score_kernel(
     int n_head, int n_kv, int64_t max_blocks,
     const __half* __restrict__ k_min, const __half* __restrict__ k_max,
     int topk, int anchors, int recent, int min_blocks,
-    float* __restrict__ scores, int32_t* __restrict__ sel_count) {
+    float* __restrict__ scores, int32_t* __restrict__ sel_count, int sgf_slots) {
     // Load query range [rows][n_head][128] aggregated by KV head into shared memory:
     // Use per-query-head signed range averaged across G? Better: compute exact per-head q_min/q_max for rows=1..16
     // into smem (for n_kv <= 2, G = 16 -> 32 heads * 128 dims * 2 floats = 32 KiB too big? No, 32 KiB fits easily!).
@@ -212,7 +221,7 @@ __global__ void __launch_bounds__(256) quest_topk_kernel(
     const int32_t* __restrict__ pos_dev, int rows, int64_t max_blocks,
     const float* __restrict__ scores,
     int topk, int anchors, int recent, int min_blocks,
-    int32_t* __restrict__ sel_blocks, int32_t* __restrict__ sel_count) {
+    int32_t* __restrict__ sel_blocks, int32_t* __restrict__ sel_count, int sgf_slots) {
     constexpr int kBins = 256;
     __shared__ int hist[kBins];
     __shared__ float s_min, s_max, s_thresh;
@@ -223,7 +232,12 @@ __global__ void __launch_bounds__(256) quest_topk_kernel(
     const int mid_lo = anchors;
     const int mid_hi = n_blocks - recent;
     if (n_blocks <= min_blocks || mid_hi - mid_lo <= topk || topk <= 0) {
-        if (threadIdx.x == 0) *sel_count = 0;
+        if (sgf_slots > 0 && n_blocks <= sgf_slots && n_blocks <= kSparseMaxSelected) {
+            for (int i = threadIdx.x; i < n_blocks; i += blockDim.x) sel_blocks[i] = i;
+            if (threadIdx.x == 0) *sel_count = n_blocks;
+        } else if (threadIdx.x == 0) {
+            *sel_count = 0;
+        }
         return;
     }
     const int total_mid = mid_hi - mid_lo;
@@ -340,12 +354,13 @@ void quest_select_blocks(const float* q, int rows, const int32_t* pos_dev, Layer
                          const QuestConfig& cfg, float* scores, int32_t* sel_blocks, int32_t* sel_count, void* stream) {
     if (!cfg.enabled || rows <= 0 || !k_min || !k_max || !scores || !sel_blocks || !sel_count) return;
     cudaStream_t st = (cudaStream_t) stream;
+    const int sgf_cap = cfg.sgf_enabled ? cfg.sgf_slots : 0;
     quest_score_kernel<<<32, 256, 0, st>>>(
         q, rows, pos_dev, sh.n_head, sh.n_kv, max_blocks,
         static_cast<const __half*>(k_min), static_cast<const __half*>(k_max),
-        cfg.topk, cfg.anchors, cfg.recent, cfg.min_blocks, scores, sel_count);
+        cfg.topk, cfg.anchors, cfg.recent, cfg.min_blocks, scores, sel_count, sgf_cap);
     quest_topk_kernel<<<1, 256, 0, st>>>(
-        pos_dev, rows, max_blocks, scores, cfg.topk, cfg.anchors, cfg.recent, cfg.min_blocks, sel_blocks, sel_count);
+        pos_dev, rows, max_blocks, scores, cfg.topk, cfg.anchors, cfg.recent, cfg.min_blocks, sel_blocks, sel_count, sgf_cap);
     check_err("quest_select_blocks");
 }
 

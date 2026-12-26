@@ -180,6 +180,7 @@ struct Attn {
     int stq_T = 0;                       ///< total rows T of the enclosing decode window
     const int32_t* sparse_blocks = nullptr; ///< optional Quest selected 64-tok block indices (global layers only)
     const int32_t* sparse_count = nullptr;  ///< device count of selected blocks (0 => exact dense fallback)
+    const int32_t* sparse_slots = nullptr;  ///< optional SGF resident VRAM slot indices matching sparse_blocks
     bool sparse_compact = false;            ///< true when sparse blocks are staged contiguously at dst[0..n_sel*64)
 };
 
@@ -195,6 +196,9 @@ struct QuestConfig {
     int anchors = 2;       ///< always-kept leading anchor blocks (2 * 64 = 128 tokens)
     int recent = 32;       ///< always-kept trailing local blocks (32 * 64 = 2,048 tokens)
     int min_blocks = 256;  ///< fall back to exact dense below this length (256 * 64 = 16,384 tokens)
+    bool sgf_enabled = false; ///< BASALT_MUSE_SGF=1: CLOCK resident VRAM block pool + Anchor Pinning (host/disk)
+    int sgf_slots = 512;      ///< resident 64-token blocks per global layer (512 * 64 = 32,768 tokens)
+    bool sgf_stats = false;   ///< BASALT_MUSE_SGF_STATS=1: print hit/miss stats on session teardown
 };
 const QuestConfig& quest_config();
 void quest_update_prefill(const SegKv& kv, KvType kv_type, LayerShape sh, int64_t pos0, int rows,
@@ -208,6 +212,29 @@ void stage_host_kv_sparse(const void* k_src, const void* v_src, void* k_dst, voi
                           int64_t k_cb, int64_t v_cb, int64_t max_cells,
                           const int32_t* pos_dev, int rows,
                           const int32_t* sel_blocks, const int32_t* sel_count, void* stream);
+
+// ---- SGF CLOCK resident VRAM block pool with Anchor Pinning (CUDA-graph-safe) -----------------------------------------
+struct SgfLayer {
+    void* res_k = nullptr;
+    void* res_v = nullptr;
+    int32_t* slot_block = nullptr;   ///< [n_slots] logical block id (-1 empty)
+    int32_t* block_slot = nullptr;   ///< [max_blocks] resident slot id (-1 absent)
+    uint8_t* slot_ref = nullptr;     ///< [n_slots] CLOCK reference bit
+    uint32_t* slot_stamp = nullptr;  ///< [n_slots] last epoch pin
+    int32_t* sel_slots = nullptr;    ///< [kSparseMaxSelected] resolved VRAM slot ids
+    int32_t* miss_b = nullptr;       ///< [kSparseMaxSelected] fetch queue block ids
+    int32_t* miss_s = nullptr;       ///< [kSparseMaxSelected] fetch queue slot ids
+    uint32_t* ctl = nullptr;         ///< [8]: epoch, hand, n_fetch, hits, misses, tail_refreshes
+    int n_slots = 0;
+};
+void sgf_reset(const SgfLayer& st, int max_blocks, void* stream);
+void sgf_invalidate_range(const SgfLayer& st, int b0, int b1, int max_blocks, void* stream);
+void sgf_resolve_and_fetch(const SgfLayer& st, const void* k_src, const void* v_src,
+                           int64_t k_cb, int64_t v_cb, int64_t ctx_cap,
+                           const int32_t* pos_dev, const int32_t* tree, int rows,
+                           int max_blocks, const QuestConfig& cfg,
+                           const int32_t* sel_blocks, const int32_t* sel_count, void* stream);
+void sgf_print_stats(const SgfLayer& st, int layer, void* stream);
 /// A tree window's kept path into place: in every layer's caches (`n` layers, k and v), the cell of position w0 + path[k]
 /// copied to the cell of w0 + k for k = 1 .. len - 1 in order (path[k] >= k and rising, so no source is overwritten
 /// before it is read).

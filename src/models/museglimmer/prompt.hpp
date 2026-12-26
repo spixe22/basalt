@@ -91,11 +91,21 @@ public:
         quest_kmax_ = kmax;
         quest_max_blocks_ = max_blocks;
     }
+    void set_disk(class MuseKvDisk* disk, float* scores, int32_t* sel, int32_t* count) {
+        disk_ = disk;
+        disk_scores_ = scores;
+        disk_sel_ = sel;
+        disk_count_ = count;
+    }
 
 private:
     const std::vector<void*>* quest_kmin_ = nullptr;
     const std::vector<void*>* quest_kmax_ = nullptr;
     int64_t quest_max_blocks_ = 0;
+    class MuseKvDisk* disk_ = nullptr;
+    float* disk_scores_ = nullptr;
+    int32_t* disk_sel_ = nullptr;
+    int32_t* disk_count_ = nullptr;
     /// Layer l's MLP of the rows in x_ into mlp_ with an adapter's steps on it, a slice of rows at a time.
     void adapted_mlp(int l, int rows, int adapter, cudaStream_t st);
     /// Project the packed rows in dact_ and add them to the tap sum, in layer order.

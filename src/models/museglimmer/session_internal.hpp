@@ -27,6 +27,7 @@
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/program/expert_spill.hpp"
 #include "models/museglimmer/drafter.hpp"
+#include "models/museglimmer/kernels/sgf_disk.hpp"
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/places.hpp"
 #include "models/museglimmer/prompt.hpp"
@@ -327,6 +328,8 @@ private:
     int32_t* quest_sel_ = nullptr;
     int32_t* quest_count_ = nullptr;
     int64_t quest_max_blocks_ = 0;
+    std::vector<SgfLayer> sgf_;              // per-layer CLOCK resident pool (global layers when BASALT_MUSE_SGF=1)
+    std::unique_ptr<class MuseKvDisk> disk_; // O_DIRECT NVMe backing when BASALT_MUSE_KV_DISK is set
 };
 
 }  // namespace basalt::models::museglimmer

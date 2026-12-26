@@ -1,6 +1,7 @@
 // src/models/museglimmer/session.cpp - a Muse Glimmer session's setup: the forward scratch its sessions share, the session's
 // own buffers, and make_session.
 #include "models/museglimmer/session_internal.hpp"
+#include "models/museglimmer/kernels/sgf_disk.hpp"
 #include "basalt/core/alloc_granule.hpp"
 
 namespace basalt::models::museglimmer {
@@ -183,6 +184,10 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
 
 Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
+    if (quest_config().sgf_stats) {
+        for (int l = 0; l < (int) sgf_.size(); ++l)
+            if (sgf_[(size_t) l].ctl) sgf_print_stats(sgf_[(size_t) l], l, stream_);
+    }
     split_sync();
     graphs_.clear();
     split_graphs_.clear();
@@ -214,7 +219,7 @@ bool Session::init(std::string& err) {
         int64_t full_cs = 0, ring_cs = 0, ring_cap = 0;
         std::vector<uint64_t> full, ring;
         pool_cells(g_, m_.kv_type(), full, ring, ring_cap, m_.cut().begin(card), m_.cut().end(card));
-        if (!full.empty()) {
+        if (!full.empty() && muse_kv_disk_dir().empty()) {
             if (m_.kv_host_vmm()) {
                 full_at.reserve(full.size());
                 for (const uint64_t cb : full) {
@@ -239,8 +244,12 @@ bool Session::init(std::string& err) {
                 const int64_t k_cb = (int64_t) full[full_next];
                 const int64_t v_cb = (int64_t) full[full_next + 1];
                 c.cap = m_.context();
-                c.k = full_at[full_next++];
-                c.v = full_at[full_next++];
+                if (!full_at.empty()) {
+                    c.k = full_at[full_next++];
+                    c.v = full_at[full_next++];
+                } else {
+                    full_next += 2;
+                }
                 c.cs = full_cs ? full_cs : k_cb;
                 c.vcs = full_cs ? full_cs : v_cb;
             }
@@ -297,6 +306,38 @@ bool Session::init(std::string& err) {
         quest_sel_ = static_cast<int32_t*>(alloc((size_t) kSparseMaxSelected * sizeof(int32_t), ok));
         quest_count_ = static_cast<int32_t*>(alloc(sizeof(int32_t), ok));
         if (ok) cudaMemset(quest_count_, 0, sizeof(int32_t));
+        if (ok && quest_config().sgf_enabled && (m_.kv_host_vmm() || !muse_kv_disk_dir().empty())) {
+            const int n_slots = quest_config().sgf_slots;
+            const int max_b = (int) quest_max_blocks_;
+            sgf_.assign((size_t) g_.n_layers, SgfLayer{});
+            for (int l = 0; l < g_.n_layers && ok; ++l) {
+                if (g_.swa[(size_t) l]) continue;
+                const KvType lt = m_.layer_kv_type(l);
+                const size_t k_bytes = (size_t) n_slots * kSparseBlock * (size_t) kv_k_cell_bytes(lt, g_.n_kv, g_.hd);
+                const size_t v_bytes = (size_t) n_slots * kSparseBlock * (size_t) kv_v_cell_bytes(lt, g_.n_kv, g_.hd);
+                SgfLayer& s = sgf_[(size_t) l];
+                s.n_slots = n_slots;
+                s.res_k = alloc(k_bytes, ok);
+                s.res_v = alloc(v_bytes, ok);
+                s.slot_block = static_cast<int32_t*>(alloc((size_t) n_slots * sizeof(int32_t), ok));
+                s.block_slot = static_cast<int32_t*>(alloc((size_t) max_b * sizeof(int32_t), ok));
+                s.slot_ref = static_cast<uint8_t*>(alloc((size_t) n_slots * sizeof(uint8_t), ok));
+                s.slot_stamp = static_cast<uint32_t*>(alloc((size_t) n_slots * sizeof(uint32_t), ok));
+                s.sel_slots = static_cast<int32_t*>(alloc((size_t) kSparseMaxSelected * sizeof(int32_t), ok));
+                s.miss_b = static_cast<int32_t*>(alloc((size_t) kSparseMaxSelected * sizeof(int32_t), ok));
+                s.miss_s = static_cast<int32_t*>(alloc((size_t) kSparseMaxSelected * sizeof(int32_t), ok));
+                s.ctl = static_cast<uint32_t*>(alloc(8 * sizeof(uint32_t), ok));
+                if (ok) sgf_reset(s, max_b, stream_);
+            }
+            if (ok) cudaStreamSynchronize(stream_);
+        }
+        if (ok && !muse_kv_disk_dir().empty()) {
+            disk_ = std::make_unique<MuseKvDisk>();
+            if (!disk_->init(muse_kv_disk_dir(), g_.swa, layer_kv(m_.kv_type(), false), g_.n_kv, g_.hd,
+                             m_.context(), quest_config().sgf_slots, err)) {
+                return false;
+            }
+        }
     }
     if (!ok) {
         cudaGetLastError();

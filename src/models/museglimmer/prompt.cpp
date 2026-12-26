@@ -1,5 +1,6 @@
 // src/models/museglimmer/prompt.cpp - the prompt path of a Muse Glimmer session (prompt.hpp).
 #include "models/museglimmer/prompt.hpp"
+#include "models/museglimmer/kernels/sgf_disk.hpp"
 
 #include "basalt/adapter/apply.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -435,6 +436,10 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
         p.q_out = qp_;
         p.kv.c[0] = caches[(size_t) l];
+    const bool use_disk_g = (disk_ && disk_->enabled() && s.window == 0);
+        if (use_disk_g) {
+            p.kv.c[0] = {disk_->tmp_k(), disk_->tmp_v(), disk_->tmp_cap(), disk_->k_cell_bytes(), disk_->v_cell_bytes()};
+        }
         attn_prep(p, rows, st);
         if (s.window == 0 && quest_kmin_ && quest_kmax_ && quest_max_blocks_ > 0 &&
             (size_t) l < quest_kmin_->size() && (*quest_kmin_)[(size_t) l] && (*quest_kmax_)[(size_t) l]) {
@@ -444,6 +449,71 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         AttnPrompt a;
         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
         a.out = att_;
+        if (use_disk_g) {
+            std::string derr;
+            if (!disk_->flush_prefill_chunk(l, pos0, rows, st, derr))
+                throw std::runtime_error(derr);
+            const int64_t k_cb = disk_->k_cell_bytes();
+            const int64_t v_cb = disk_->v_cell_bytes();
+            const int64_t cap_cells = ((int64_t) (stage_bytes_ / (size_t) k_cb) - rows - 128) / 64 * 64;
+            const char* sp_env = std::getenv("BASALT_MUSE_DISK_SPARSE_PREFILL");
+            const int64_t max_dense = (sp_env && std::atoi(sp_env) != 0) ? std::min<int64_t>(16384, cap_cells) : cap_cells;
+            int64_t prior_cells = 0;
+            if (pos0 > 0 && pos0 <= max_dense) {
+                if (!disk_->read_prefix_to_device(l, pos0, tmp_, mlp_, st, derr))
+                    throw std::runtime_error(derr);
+                prior_cells = pos0;
+            } else if (pos0 > 0 && disk_scores_ && disk_sel_ && disk_count_ && quest_kmin_ && quest_kmax_) {
+                // Sparse prefill: pick anchors + topk + recent blocks strictly < pos0 / 64 using trailing chunk queries.
+                const int q_rows = std::min(rows, 16);
+                const float* q_tail = qp_ + (size_t) (rows - q_rows) * (size_t) s.n_head * (size_t) s.hd;
+                const int32_t prev_pos = (int32_t) (pos0 - 1);
+                const int32_t* p_prev = pos + 0;   // write into a dedicated device int via tiny copy to cpos_? Use io_!
+                cudaMemcpyAsync(io_, &prev_pos, sizeof(int32_t), cudaMemcpyHostToDevice, st);
+                p_prev = io_;
+                QuestConfig pc = quest_config();
+                pc.sgf_enabled = false;
+                pc.min_blocks = 0;
+                const int max_sel_prior = (int) std::min<int64_t>(kSparseMaxSelected - 1, std::max<int64_t>(16, cap_cells / 64 - 1));
+                pc.topk = std::min(pc.topk, std::max(0, max_sel_prior - pc.anchors - pc.recent));
+                quest_select_blocks(q_tail, q_rows, p_prev, s, (*quest_kmin_)[(size_t) l], (*quest_kmax_)[(size_t) l],
+                                    quest_max_blocks_, pc, disk_scores_, disk_sel_, disk_count_, st);
+                int32_t n_sel = 0;
+                std::vector<int32_t> h_sel;
+                cudaMemcpyAsync(&n_sel, disk_count_, sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+                cudaStreamSynchronize(st);
+                const int64_t full_prior_blks = pos0 / kSparseBlock;
+                if (n_sel > 0) {
+                    h_sel.resize((size_t) n_sel);
+                    cudaMemcpyAsync(h_sel.data(), disk_sel_, (size_t) n_sel * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+                    cudaStreamSynchronize(st);
+                } else {
+                    h_sel.resize((size_t) full_prior_blks);
+                    for (int64_t bi = 0; bi < full_prior_blks; ++bi) h_sel[(size_t) bi] = (int32_t) bi;
+                }
+                const int64_t part = pos0 % kSparseBlock;
+                if (part > 0 && (h_sel.empty() || h_sel.back() != (int32_t) full_prior_blks))
+                    h_sel.push_back((int32_t) full_prior_blks);
+                if (!disk_->read_blocks_to_device(l, h_sel.data(), (int) h_sel.size(), tmp_, mlp_, st, derr))
+                    throw std::runtime_error(derr);
+                prior_cells = part > 0 ? ((int64_t) (h_sel.size() - 1) * kSparseBlock + part)
+                                       : ((int64_t) h_sel.size() * kSparseBlock);
+            }
+            const int64_t src_cell = pos0 % disk_->tmp_cap();
+            cudaMemcpyAsync(reinterpret_cast<uint8_t*>(tmp_) + (size_t) prior_cells * (size_t) k_cb,
+                            static_cast<const uint8_t*>(disk_->tmp_k()) + (size_t) src_cell * (size_t) k_cb,
+                            (size_t) rows * (size_t) k_cb, cudaMemcpyDeviceToDevice, st);
+            cudaMemcpyAsync(reinterpret_cast<uint8_t*>(mlp_) + (size_t) prior_cells * (size_t) v_cb,
+                            static_cast<const uint8_t*>(disk_->tmp_v()) + (size_t) src_cell * (size_t) v_cb,
+                            (size_t) rows * (size_t) v_cb, cudaMemcpyDeviceToDevice, st);
+            a.kv = {tmp_, mlp_, prior_cells + rows, k_cb, v_cb};
+            a.pos0 = prior_cells;
+            a.stage_k = nullptr;
+            a.stage_v = nullptr;
+            a.stage_bytes = 0;
+            a.host_vmm = false;
+            attn_prompt(a, rows, st);
+        } else {
         const bool stage_host = m.kv_host_vmm() && s.window == 0;
         const bool used_prefetch = stage_host && prefetched_l == l;
         if (used_prefetch) {
@@ -487,6 +557,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
         attn_prompt(a, rows, st);
         if (used_prefetch) start_prefetch(next_global(l + 1));
+        }
         if (mx8) {
             mx::quantize_tokens(att_, rows, qd, qd, mxa_, st);
             mx::Product p = one(w.o, mxa_);

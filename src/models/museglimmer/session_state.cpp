@@ -5,6 +5,7 @@
 namespace basalt::models::museglimmer {
 
 size_t Session::running_bytes() const {
+    if (disk_ && disk_->enabled()) return 0;
     size_t n = 0;
     for (int c = 0; c < m_.cut().cards(); ++c)   // a card's rings in one range
         for (int l = m_.cut().begin(c); l < m_.cut().end(c); ++l)
@@ -79,6 +80,7 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
 }
 
 size_t Session::cells_bytes(int64_t positions) const {
+    if (disk_ && disk_->enabled()) return 0;
     size_t n = 0;
     for (int l = 0; l < g_.n_layers; ++l)
         if (!g_.swa[(size_t) l]) n += (size_t) positions * (cell_bytes() + v_cell_bytes());
@@ -92,6 +94,7 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
     cudaStreamSynchronize(stream_);
     if (!split_sync()) return {model::Status::Error, "museglimmer: a card's stream failed"};
     kv.clear();
+    if (disk_ && disk_->enabled()) return {};
     for (int l = 0; l < g_.n_layers; ++l) {
         if (g_.swa[(size_t) l]) continue;
         const LayerShape s = g_.shape(l);
@@ -127,7 +130,12 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     if (model::Result b = kv_back(positions); !b.ok()) return b;
     cudaStreamSynchronize(stream_);
     draft_reset(positions);
+    if (!sgf_.empty()) {
+        for (int l = 0; l < (int) sgf_.size(); ++l)
+            if (sgf_[(size_t) l].ctl) sgf_reset(sgf_[(size_t) l], (int) quest_max_blocks_, stream_);
+    }
     if (!split_sync()) return {model::Status::Error, "museglimmer: a card's stream failed"};
+    if (disk_ && disk_->enabled()) return {};
     size_t i = 0;
     for (int l = 0; l < g_.n_layers; ++l) {
         if (g_.swa[(size_t) l]) continue;

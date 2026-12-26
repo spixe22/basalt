@@ -4,6 +4,7 @@
 #include "models/museglimmer/model.hpp"
 
 #include "models/museglimmer/drafter.hpp"
+#include "models/museglimmer/kernels/sgf_disk.hpp"
 #include "models/museglimmer/places.hpp"
 #include "models/museglimmer/prompt.hpp"
 
@@ -375,8 +376,10 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     cudaGetDevice(&device_);
     load_dev_ = device_;
     kv_ = kv_type_of(req.kv);
-    kv_host_vmm_ = req.kv_host_vmm && core::vmm::host_granularity() > 0;
-    if (req.kv_host_vmm && !kv_host_vmm_)
+    kv_host_vmm_ = (req.kv_host_vmm && core::vmm::host_granularity() > 0) && muse_kv_disk_dir().empty();
+    const bool kv_disk = !muse_kv_disk_dir().empty();
+    const bool skip_global_vram = kv_host_vmm_ || kv_disk;
+    if (req.kv_host_vmm && !kv_host_vmm_ && !kv_disk)
         basalt::log::warn("basalt museglimmer", "--kv-resident host requested, but host NUMA VMM is unavailable; using VRAM KV cells");
     const Geometry& g = pack_.geo;
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
@@ -467,7 +470,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         if (!vis_.stage(vg, fd_, find, err)) return fail("vision: " + err);
         basalt::core::gpu_mem_info(&after, &total);
         vision_modules = std::min<uint64_t>(before > after ? before - after : 0, asked / 2);
-        const int64_t stage_cells = (kv_host_vmm_ || (!cut_.split() && kv_ != KvType::F16)) ? want : 0;
+        const int64_t stage_cells = (kv_host_vmm_ || (!cut_.split() && !kv_disk && kv_ != KvType::F16)) ? want : 0;
         vision_extra = vision_room(pack_, true, has_drafter(), stage_cells);
         basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB staged in page-locked RAM (its kernels' %.0f MiB inside the "
                           "card's spare), a request's pictures take %.2f GiB of the card while they are read, %.2f GiB of it lent by "
@@ -478,8 +481,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     }
 
     // the context: what the weights leave, less the card's spare
-    if (want < 1024 || (g.context_length > 0 && want > g.context_length))
-        return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
+    const int64_t ctx_cap = muse_extend_ctx_enabled() ? std::max<int64_t>(g.context_length, 1048576) : g.context_length;
+    if (want < 1024 || (ctx_cap > 0 && want > ctx_cap))
+        return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(ctx_cap));
     const size_t dev_mark = dev_.size();
     const uint64_t weight_mark = weight_bytes_;
     auto place_layers = [&](core::LoadPlan& layer_reads) -> bool {
@@ -572,12 +576,12 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const auto one_conv_with = [&](int alloc_slots) {
         return shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), pack_.has_stq, pack_.mx8, verify_rows(), kv_host_vmm_,
                             alloc_slots) +
-               spare + vision_extra + kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), verify_rows(), kv_host_vmm_);
+               spare + vision_extra + kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), verify_rows(), skip_global_vram);
     };
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     if (req.kv_floor != 0 && gran == 0) return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " needs the driver's virtual memory management");
     kv_floor_ = req.kv_floor;
-    floor_shape_ = kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), verify_rows(), gran, 0, -1, true, kv_host_vmm_);
+    floor_shape_ = kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), verify_rows(), gran, 0, -1, true, skip_global_vram);
     floor_shapes_ = {floor_shape_};
     int alloc_slots = 0;
     kv_alias_prompt_ = false;
@@ -780,19 +784,21 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const program::VramReserve reserve =
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
     const bool drafter = req.draft && g.draft.layers > 0;
-    const bool kv_host_vmm = req.kv_host_vmm && core::vmm::host_granularity() > 0;
-    const int64_t stage_cells = (kv_host_vmm || kv != KvType::F16) ? want : 0;
-    c.reserve = (uint64_t) reserve.mib * kMiB + vision_room(pack, req.vision, drafter, stage_cells);
+    const bool kv_disk = !muse_kv_disk_dir().empty();
+    const bool kv_host_vmm = (req.kv_host_vmm && core::vmm::host_granularity() > 0) && !kv_disk;
+    const bool skip_global_vram = kv_host_vmm || kv_disk;
+    const int64_t stage_cells = (kv_host_vmm || (!kv_disk && kv != KvType::F16)) ? want : 0;
+    c.reserve += (uint64_t) reserve.mib * kMiB + vision_room(pack, req.vision, drafter, stage_cells);
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     const int rows = verify_rows(pack, req, false);
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
-    const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv, drafter, rows, kv_host_vmm);
+    const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv, drafter, rows, skip_global_vram);
     const auto need_with = [&](int alloc_slots) {
         const uint64_t sh = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, alloc_slots);
         return sh + c.reserve + conv;
     };
     const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows,
-                                                    core::vmm::supported() ? core::vmm::granularity() : 0, 0, -1, true, kv_host_vmm);
+                                                    core::vmm::supported() ? core::vmm::granularity() : 0, 0, -1, true, skip_global_vram);
     const int alloc_slots = !kv_host_vmm ? 0
                           : (n_sess == 1 && prompt_aliases_two(g, want, kv)) ? 0
                           : (staging_fits(need_with(2), free_b, shape.plan, req.kv_floor) ? 2 : (n_sess == 1 ? 0 : 1));
@@ -801,9 +807,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.workspace = shared;
     c.kv_full = conv;
     for (int l = 0; l < g.n_layers; ++l)
-        if (!g.swa[(size_t) l] && !kv_host_vmm) c.kv_per_token += cell_bytes_k(g, kv, false) + cell_bytes_v(g, kv, false);
-    if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
-        p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
+        if (!g.swa[(size_t) l] && !skip_global_vram) c.kv_per_token += cell_bytes_k(g, kv, false) + cell_bytes_v(g, kv, false);
+    const int64_t ctx_cap = muse_extend_ctx_enabled() ? std::max<int64_t>(g.context_length, 1048576) : g.context_length;
+    if (want < 1024 || (ctx_cap > 0 && want > ctx_cap)) {
+        p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(ctx_cap);
     } else if (c.weights > c.free) {
         p.why = "museglimmer: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights, " +
                 std::to_string(c.free >> 20) + " MiB are free";

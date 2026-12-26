@@ -1,5 +1,6 @@
 // src/models/museglimmer/session_prompt.cpp - a Muse Glimmer session's prompt: the chunks of the canonical grid.
 #include "models/museglimmer/session_internal.hpp"
+#include "models/museglimmer/kernels/sgf_disk.hpp"
 
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/vision/video.hpp"
@@ -38,9 +39,22 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             try {
                 if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, staged, next);
                 else {
+                    if (!sgf_.empty()) {
+                        const int b0 = (int) (at / kSparseBlock);
+                        const int b1 = (int) ((at + n - 1) / kSparseBlock);
+                        if (at == 0 && t0 == 0 && disk_ && disk_->enabled()) disk_->reset_all();
+                        for (int l = 0; l < (int) sgf_.size(); ++l) {
+                            if (!sgf_[(size_t) l].ctl) continue;
+                            if (at == 0 && t0 == 0) sgf_reset(sgf_[(size_t) l], (int) quest_max_blocks_, ps);
+                            else sgf_invalidate_range(sgf_[(size_t) l], b0, b1, (int) quest_max_blocks_, ps);
+                        }
+                    }
                     if (quest_config().enabled && !quest_kmin_.empty())
                         sh_->prompt.set_quest(&quest_kmin_, &quest_kmax_, quest_max_blocks_);
+                    if (disk_ && disk_->enabled())
+                        sh_->prompt.set_disk(disk_.get(), quest_scores_, quest_sel_, quest_count_);
                     sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, adapter_);
+                    sh_->prompt.set_disk(nullptr, nullptr, nullptr, nullptr);
                     sh_->prompt.set_quest(nullptr, nullptr, 0);
                 }
                 staged = next > 0;
